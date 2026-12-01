@@ -112,10 +112,69 @@ it("keeps platform connections usable when recovery reads fail and tab labels re
   vi.spyOn(globalThis,"fetch").mockImplementation(async (input) => input === "/api/fleet/connectors" ? new Response(JSON.stringify({connectors:[]})) : new Response(JSON.stringify({message:"unavailable"}),{status:503}));
   mount(<IntegrationsPage/>);
   expect(await screen.findByText("尚未配置集成。")).toBeTruthy();
-  const recovery=screen.getByRole("tab",{name:"同步恢复 未知"});
+  const recovery=screen.getByRole("tab",{name:"同步恢复"});
   await userEvent.click(recovery);
   expect(await screen.findByRole("alert")).toHaveProperty("textContent",expect.stringContaining("同步恢复记录读取失败"));
   expect(screen.queryByText(/\[object Object\]/)).toBeNull();
+});
+
+it("checks a Slack message link from the recovery page before offering the existing inbox retry", async () => {
+  const {default:IntegrationsPage} = await import("../src/IntegrationsPage.js");
+  const postId = "a".repeat(64);
+  const queue = "/api/connectors/team-slack/slack-posts";
+  const reconcile = `${queue}/${postId}/reconcile`;
+  const retry = "/api/connectors/dead-letters/inbox-1/retry";
+  const posts = [{ id: postId, channel: "C123", threadId: "1727006300.001000", attemptedAt: "2026-12-01T19:00:00Z" }];
+  let recorded = false, retried = false;
+  const changes: Array<{path: string; messageId?: string}> = [];
+  const mock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, options) => {
+    const path = String(input);
+    if (path === "/api/fleet/connectors") return Response.json({ connectors: [{
+      id: "team-slack", definitionId: "messaging.slack", displayName: "Team Slack", kind: "messaging",
+      health: "HEALTHY", checkedAt: "2026-12-01T19:00:00Z",
+    }] });
+    if (path === "/api/connectors/dead-letters") return Response.json({ deadLetters: retried ? [] : [{
+      id: "inbox-1", connectorInstanceId: "team-slack", source: "inbox", sourceId: "delivery-1", reason: "PERMANENT_FAILURE",
+      createdAt: "2026-12-01T19:00:00Z", canRetry: true,
+    }] });
+    if (path === queue) return Response.json({ posts: recorded ? [] : posts, nextAfter: null });
+    if (path === reconcile && options?.method === "POST") {
+      changes.push({ path, ...JSON.parse(String(options.body)) });
+      recorded = changes.length > 1;
+      return Response.json({ state: recorded ? "recorded" : "unconfirmed" });
+    }
+    if (path === retry && options?.method === "POST") {
+      changes.push({ path });
+      retried = true;
+      return Response.json({ retried: true });
+    }
+    throw Error("Unexpected route");
+  });
+  const user = userEvent.setup();
+  mount(<IntegrationsPage/>);
+  await screen.findByText("Team Slack");
+  expect(mock.mock.calls.some(([path]) => path === queue)).toBe(false);
+  await user.click(await screen.findByRole("tab", {name: "同步恢复"}));
+  expect(await screen.findByText("频道 C123")).toBeTruthy();
+  await user.click(screen.getByRole("button", {name: "核对送达"}));
+  const dialog = within(screen.getByRole("dialog", {name: "核对 Slack 送达"}));
+  const field = dialog.getByLabelText("Slack 消息链接或时间戳");
+  const submit = dialog.getByRole("button", {name: "核对并记录回执"});
+  await user.type(field, "https://team.slack.com/archives/C456/p1727006400000123");
+  await user.click(submit);
+  expect(dialog.getByRole("alert").textContent).toContain("原频道");
+  expect(changes).toHaveLength(0);
+  await user.clear(field);
+  await user.type(field, "https://team.slack.com/archives/C123/p1727006400000123?thread_ts=1727006300.001000");
+  await user.click(submit);
+  expect((await dialog.findByRole("alert")).textContent).toContain("未确认送达");
+  await user.click(submit);
+  expect(await screen.findByText("已确认 Slack 送达。相关失败记录可从失败队列重试。")).toBe(document.activeElement);
+  expect(await screen.findByText("暂无待核对的 Slack 消息。")).toBeTruthy();
+  expect(changes).toEqual([{ path: reconcile, messageId: "1727006400.000123" }, { path: reconcile, messageId: "1727006400.000123" }]);
+  await user.click(screen.getByRole("button", {name: "重试"}));
+  expect(await screen.findByText("暂无同步失败记录。")).toBeTruthy();
+  expect(changes.at(-1)).toEqual({ path: retry });
 });
 
 it("loads bounded repository refs only on request and preserves the chosen base reference",async()=>{

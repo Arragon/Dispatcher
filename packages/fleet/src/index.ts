@@ -46,6 +46,7 @@ export interface FleetRunInput {
 
 export interface FleetConnectorInput {
   id: string;
+  definitionId?: string;
   displayName: string;
   kind: string;
   health: string;

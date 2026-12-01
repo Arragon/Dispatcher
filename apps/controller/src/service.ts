@@ -1870,6 +1870,7 @@ export class ControllerService {
       const health = contextChanged||expired ? "UNKNOWN" as const : probe?.health ?? adapter.instance.health;
       return {
         id: adapter.instance.id,
+        definitionId: adapter.definition.id,
         displayName: adapter.instance.displayName,
         kind: adapter.instance.kind,
         health,

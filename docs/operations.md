@@ -366,6 +366,11 @@ field exceeds the review limit. Use the archived data for further analysis.
 Outgoing Slack text posts record a durable attempt before sending. A Slack
 429 response saves the retry time for that configured Slack route. If the
 response is lost, Dispatcher holds repeated attempts across Controller restarts.
+In the Dashboard, open **平台集成 → 同步恢复 → Slack 待核对消息**.
+Choose the attempt, then paste the link to the existing Slack message.
+Once the page confirms delivery, retry the related inbox entry from the
+failure queue if it needs to finish processing.
+
 On the running Controller, use the owner-authenticated
 `GET /api/connectors/<id>/slack-posts` to find the unresolved post's ID,
 channel, thread and approximate send time. Follow `nextAfter` with `?after=<id>`
