@@ -38,7 +38,9 @@ it("reaps native RPC processes before returning and rejects mutating methods",as
   const {readCodexNative}=await import("../src/codex-catalog.js");const {mkdtempSync,writeFileSync,readFileSync,chmodSync,rmSync}=await import("node:fs");const {tmpdir}=await import("node:os");const {join}=await import("node:path");
   const directory=mkdtempSync(join(tmpdir(),"codex-rpc-")),executable=join(directory,"native"),marker=join(directory,"closed");
   try{
-    writeFileSync(executable,`#!${process.execPath}\nconst rl=require('node:readline').createInterface({input:process.stdin});process.on('SIGTERM',()=>{require('node:fs').writeFileSync(${JSON.stringify(marker)},'closed');process.exit(0);});rl.on('line',line=>{const m=JSON.parse(line);if(m.id)console.log(JSON.stringify({id:m.id,result:m.id===1?{}:{data:[],nextCursor:null}}));});`);chmodSync(executable,0o755);
+    // The reader closes stdin before draining the group. Either EOF or SIGTERM
+    // can end the fixture, and both must record its actual exit.
+    writeFileSync(executable,`#!${process.execPath}\nconst rl=require('node:readline').createInterface({input:process.stdin});process.once('exit',()=>require('node:fs').writeFileSync(${JSON.stringify(marker)},'closed'));process.once('SIGTERM',()=>process.exit(0));rl.on('line',line=>{const m=JSON.parse(line);if(m.id)console.log(JSON.stringify({id:m.id,result:m.id===1?{}:{data:[],nextCursor:null}}));});`);chmodSync(executable,0o755);
     const input={executable,codexHome:directory,workspacePath:directory,method:"model/list" as const,params:{}};
     expect(await readCodexNative(input)).toMatchObject({data:[]});expect(readFileSync(marker,"utf8")).toBe("closed");
     await expect(readCodexNative({...input,method:"thread/start" as never})).rejects.toMatchObject({code:"READ_ONLY_QUERY_REQUIRED"});
@@ -51,7 +53,7 @@ it("cancels an owned read-only RPC and confirms its process closure",async()=>{
   const directory=mkdtempSync(join(tmpdir(),"codex-cancel-rpc-")),executable=join(directory,"native"),ready=join(directory,"ready"),closed=join(directory,"closed"),abort=new AbortController();
   const marker=fixtureMarker(ready);let outcome:Promise<unknown>|undefined;
   try{
-    writeFileSync(executable,`#!${process.execPath}\nprocess.on('SIGTERM',()=>{require('node:fs').writeFileSync(${JSON.stringify(closed)},'closed');process.exit(0);});require('node:fs').writeFileSync(${JSON.stringify(ready)},'ready');process.stdin.resume();`);chmodSync(executable,0o755);
+    writeFileSync(executable,`#!${process.execPath}\nprocess.once('exit',()=>require('node:fs').writeFileSync(${JSON.stringify(closed)},'closed'));process.once('SIGTERM',()=>process.exit(0));require('node:fs').writeFileSync(${JSON.stringify(ready)},'ready');process.stdin.resume();`);chmodSync(executable,0o755);
     outcome=fixtureOutcome(readCodexNative({executable,codexHome:directory,workspacePath:directory,method:"model/list",params:{},signal:abort.signal}));
     await awaitFixtureReady(marker.ready,outcome);abort.abort();expect(await outcome).toMatchObject({error:{code:"MODEL_CATALOG_CANCELLED"}});expect(readFileSync(closed,"utf8")).toBe("closed");
   }finally{abort.abort();await outcome;marker.close();rmSync(directory,{recursive:true,force:true});}
