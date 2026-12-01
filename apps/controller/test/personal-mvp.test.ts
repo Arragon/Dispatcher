@@ -328,7 +328,7 @@ describe("Slack ingress", () => {
     const slack = await slackHarness({
       clock: () => new Date(now),
       backgroundWorker: { inboxMaxAttempts: 2, inboxBaseDelayMs: 1_000 },
-      fetch: async () => new Response("unavailable", { status: 500 }),
+      fetch: async () => new Response(null, { status: 429, headers: { "Retry-After": "1" } }),
     });
     await slack.send("EvFail");
     await slack.service.runBackgroundCycle();
