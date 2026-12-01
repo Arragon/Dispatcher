@@ -99,6 +99,13 @@ export function readRestoreReview(path: string) {
           substr(status, 1, 513) AS status, attempt
         FROM outbox_events WHERE status<>'DELIVERED' ORDER BY id
       `),
+      slackPosts: rows(`
+        SELECT substr(id, 1, 513) AS id,
+          substr(json_extract(document_json,'$.connectorId'),1,513) AS connectorId,
+          substr(json_extract(document_json,'$.state'),1,513) AS state
+        FROM entities WHERE kind='slack-post'
+          AND COALESCE(json_extract(document_json,'$.state'),'UNKNOWN')<>'SENT' ORDER BY id
+      `),
       nativeBindings: rows(`
         SELECT substr(b.session_id, 1, 513) AS sessionId, substr(b.profile_id, 1, 513) AS profileId,
           substr(c.active_run_id, 1, 513) AS runId, c.epoch, c.state

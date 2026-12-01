@@ -1,6 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { ConnectorDefinition, ConnectorInstance } from "@dispatcher/domain";
 import { ConnectorError, createConnectorDefinition, type ConnectorAdapter, type ConnectorProbeResult } from "./contracts.js";
+import { SlackPostUnconfirmed, type SlackPostJournal } from "./slack-post-journal.js";
 
 export interface Notification {
   channel: string;
@@ -44,6 +45,12 @@ export interface MessagingIngress {
 }
 
 const SLACK_USER_SUBTYPES = new Set(["file_share", "thread_broadcast", "me_message"]);
+const SLACK_POST_AUTH_REFUSALS = new Set(["not_authed", "invalid_auth", "token_revoked", "token_expired",
+  "account_inactive", "missing_scope", "no_permission"]);
+const SLACK_POST_REFUSALS = new Set(["channel_not_found", "not_in_channel", "is_archived", "cannot_reply_to_message",
+  "restricted_action_thread_locked", "restricted_action_read_only_channel", "restricted_action_non_threadable_channel",
+  "restricted_action_thread_only_channel", "invalid_blocks", "invalid_blocks_format", "invalid_metadata_format",
+  "invalid_metadata_schema", "metadata_too_large", "metadata_must_be_sent_from_app"]);
 
 export interface OutboundMessage {
   channel: string;
@@ -161,6 +168,9 @@ export interface SlackConnectorOptions {
   apiBase?: string;
   maxBodyBytes?: number;
   clock?: () => Date;
+  postJournal?: SlackPostJournal;
+  postContext?: () => string;
+  postClock?: () => Date;
 }
 
 interface SlackApiResponse {
@@ -221,7 +231,10 @@ export class SlackMessagingConnector implements MessagingAdapter {
   }
 
   async reply(message: OutboundMessage, idempotencyKey: string): Promise<{ externalMessageId: string }> {
-    let externalMessageId = this.outbound.get(idempotencyKey);
+    const journal = this.options.postJournal;
+    let externalMessageId = journal
+      ? await this.postTrackedMessage(journal, message, idempotencyKey)
+      : this.outbound.get(idempotencyKey);
     if (!externalMessageId) {
       const result = await this.slack("chat.postMessage", { channel: message.channel, text: message.text, ...(message.threadId ? { thread_ts: message.threadId } : {}), ...(message.blocks ? { blocks: message.blocks } : {}) });
       if (!result.ok) throw new ConnectorError(result.error === "ratelimited" ? "RATE_LIMITED" : "TEMPORARY", `Slack outbound failed: ${String(result.error ?? "unknown")}`, { retryable: true, operation: "write" });
@@ -243,6 +256,76 @@ export class SlackMessagingConnector implements MessagingAdapter {
       this.uploaded.add(fileKey);
     }
     return { externalMessageId };
+  }
+
+  private async postTrackedMessage(journal: SlackPostJournal, message: OutboundMessage, key: string) {
+    const now = () => (this.options.postClock?.() ?? this.now()).getTime();
+    const apiBase = this.options.apiBase ?? "https://slack.com/api";
+    const body = { channel: message.channel, text: message.text,
+      ...(message.threadId ? { thread_ts: message.threadId } : {}), ...(message.blocks ? { blocks: message.blocks } : {}) };
+    const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+    const context = this.options.postContext?.();
+    const identity = {
+      id: hash(`slack.chat.postMessage\n${key}`), connectorId: this.instance.id,
+      channel: body.channel, ...(body.thread_ts ? { threadId: body.thread_ts } : {}),
+      rateKey: hash(JSON.stringify([apiBase, this.options.botTokenRef])),
+      routeHash: hash(JSON.stringify([apiBase, this.options.botTokenRef, context])),
+      requestHash: hash(JSON.stringify(body)),
+    };
+    const payload = JSON.stringify({ ...body, ...(apiBase === "https://slack.com/api" ? { metadata: {
+      event_type: "dispatcher_message", event_payload: { dispatch_id: identity.id },
+    } } : {}) });
+    const saved = journal.receipt(identity, now());
+    if (saved) return saved;
+    const token = await this.options.resolveSecret(this.options.botTokenRef);
+    if (this.options.postContext?.() !== context) {
+      throw new SlackPostUnconfirmed(identity.id, "Slack credentials or routing changed before posting. Review the original delivery.");
+    }
+    const started = journal.begin(identity, now());
+    if ("messageId" in started) return started.messageId;
+    const { attemptId } = started;
+    let response: Response;
+    try {
+      response = await this.fetcher(`${apiBase}/chat.postMessage`, {
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000),
+        headers: { Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json; charset=utf-8" }, body: payload,
+      });
+    } catch { throw new SlackPostUnconfirmed(identity.id); }
+    const finish = (outcome: Parameters<SlackPostJournal["finish"]>[2], now: number) => {
+      try { journal.finish(identity, attemptId, outcome, now); }
+      catch { throw new SlackPostUnconfirmed(identity.id); }
+    };
+    const rateLimited = (): never => {
+      const header = response.headers.get("retry-after");
+      const seconds = header && /^[0-9]{1,9}$/.test(header) ? Number(header) : 1;
+      const receivedAt = now(), delay = seconds * 1000;
+      finish({ state: "RETRY", retryAt: receivedAt + delay }, receivedAt);
+      throw new ConnectorError("RATE_LIMITED", "Slack rate limit", {
+        retryable: true, retryAfterMs: delay, operation: "write",
+      });
+    };
+    const rejected = (code: "AUTH" | "PERMANENT", message: string): never => {
+      finish(undefined, now());
+      throw new ConnectorError(code, message, { retryable: false, operation: "write" });
+    };
+    if (response.status === 429) return rateLimited();
+    if (response.status === 401) return rejected("AUTH", "Slack rejected the posting credentials.");
+    if (!response.ok) throw new SlackPostUnconfirmed(identity.id);
+    let result: SlackApiResponse;
+    try { result = await response.json() as SlackApiResponse; }
+    catch { throw new SlackPostUnconfirmed(identity.id); }
+    if (result?.ok === false && (result.error === "ratelimited" || result.error === "rate_limited")) return rateLimited();
+    if (result?.ok === false && typeof result.error === "string") {
+      if (SLACK_POST_AUTH_REFUSALS.has(result.error)) return rejected("AUTH", "Slack rejected the posting credentials.");
+      if (SLACK_POST_REFUSALS.has(result.error)) return rejected("PERMANENT", "Slack refused this message.");
+    }
+    const messageId = result?.ts ?? result?.message?.ts;
+    if (result?.ok !== true || typeof messageId !== "string" || !/^[0-9]{1,20}\.[0-9]{1,12}$/.test(messageId)) {
+      throw new SlackPostUnconfirmed(identity.id);
+    }
+    finish({ state: "SENT", messageId }, now());
+    return messageId;
   }
 
   private parseBody(body: string, contentType: string): Record<string, unknown> {

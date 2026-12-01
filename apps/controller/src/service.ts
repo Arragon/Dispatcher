@@ -164,6 +164,8 @@ import {
   GitHubScmConnector,
   LinearTaskConnector,
   SlackMessagingConnector,
+  SlackPostJournal,
+  SlackPostUnconfirmed,
   MessagingIdentityService,
   ConversationBindingService,
   AttentionNotificationPolicy,
@@ -272,7 +274,7 @@ interface DeliveryFeedback {
   generation: number;
   body: string;
   severity: Notification["severity"];
-  status: "PENDING" | "SENT" | "OBSOLETE";
+  status: "PENDING" | "SENT" | "OBSOLETE" | "DECLINED" | "NEEDS_REVIEW";
   failures: number;
   nextAttemptAt: string;
 }
@@ -1506,6 +1508,16 @@ export class ControllerService {
           botTokenRef: configured.credentialRef,
           signingSecretRef,
           resolveSecret: (reference) => this.secrets.resolve(reference, { principal: "controller", purpose: "integration" }),
+          postJournal: new SlackPostJournal(this.database),
+          postContext: () => {
+            const current = this.configuration.current().config.connectors.find(connector => connector.id === configured.id);
+            if (!current?.enabled || !isDeepStrictEqual(configured, current)) {
+              throw new SlackPostUnconfirmed(undefined, "Slack connector configuration changed before posting. Review the original delivery.");
+            }
+            this.credentialContext.assertAvailable(current);
+            return this.slackRouteFingerprint(current.id)!;
+          },
+          postClock: () => this.now(),
           ...(this.options.integrationFetch ? { fetch: this.options.integrationFetch } : {}),
           ...(stringSetting(configured.settings?.apiBase) ? { apiBase: stringSetting(configured.settings?.apiBase)! } : {}),
         }));
@@ -2058,6 +2070,14 @@ export class ControllerService {
 
   private canRetryDeadLetter(entry:{source:string;sourceId:string}):boolean{return entry.source==="outbox"||entry.source==="inbox"&&entry.sourceId.startsWith(`${MESSAGING_INBOX_KIND}:`);}
   private connectorConfigurationFingerprint(id:string):string{const config=this.configuration.current().config,connector=config.connectors.find(entry=>entry.id===id)??{id,compatibility:config.integrations};return contentHash({connector,credentials:this.credentialContext.fingerprint(connector)});}
+  private slackRouteFingerprint(id: string): string | undefined {
+    const connector = this.configuration.current().config.connectors.find(entry =>
+      entry.id === id && entry.definitionId === "messaging.slack" && entry.kind === "messaging" && entry.enabled);
+    if (!connector) return undefined;
+    const route = { apiBase: stringSetting(connector.settings?.apiBase) ?? "https://slack.com/api",
+      botTokenRef: connector.credentialRef, signingSecretRef: stringSetting(connector.settings?.signingSecretRef) };
+    return contentHash({ route, credentials: this.credentialContext.fingerprint(route) });
+  }
   private diagnosticsSnapshot(){
     const current=this.configuration.current(),now=this.now(),runs=this.database.listEntities<JsonValue>("run") as unknown as Run[];
     const profiles=current.config.agentProfiles.map(profile=>{const view=this.profileConsoleView(profile.id),signals=this.resourceRegistry.signalsFor(profile.id).sort((a,b)=>Date.parse(b.checkedAt)-Date.parse(a.checkedAt));if(view.resources.status==="unknown"&&signals[0]&&Date.parse(signals[0].checkedAt)+this.resourceRegistry.maxSignalAgeMs<now.getTime())view.resources={status:"stale",observedAt:signals[0].checkedAt,source:signals[0].source,reasonCode:"RESOURCE_EVIDENCE_EXPIRED"};return view;});
@@ -4231,8 +4251,8 @@ export class ControllerService {
     if (!this.attentionNotifications.shouldNotify({ taskId: attentionSubject, state, generation: run.generation })) return;
     const idempotencyKey = `attention:${run.taskId}:${state}:${run.generation}${state === "WAITING_USER" ? `:${binding?.revision ?? 1}` : ""}`;
     if (this.database.getEntity<JsonValue>("attention-notification", idempotencyKey)) return;
-    const connector = (binding ? this.connectors.get<MessagingAdapter>(binding.connectorInstanceId) : undefined)
-      ?? this.connectors.list("messaging").find((entry) => this.messagingChannels.has(entry.instance.id)) as MessagingAdapter | undefined;
+    const connector = binding ? this.connectors.get<MessagingAdapter>(binding.connectorInstanceId)
+      : this.connectors.list("messaging").find((entry) => this.messagingChannels.has(entry.instance.id)) as MessagingAdapter | undefined;
     if (!connector) return;
     const channel = binding?.conversationId ?? this.messagingChannels.get(connector.instance.id)!;
     const task = this.database.getCanonicalTask<JsonValue>(run.taskId)?.document as unknown as Task | undefined;
@@ -4264,8 +4284,10 @@ export class ControllerService {
         await this.notifyAttention(run);
       }
       catch (error) {
-        this.attentionNotifications.recover(run.taskId);
-        this.app.log.warn({ error: redactValue(error), runId: run.id }, "attention notification will retry");
+        const retryable = !(error instanceof ConnectorError) || error.options.retryable;
+        if (retryable) this.attentionNotifications.recover(run.taskId);
+        this.app.log.warn({ error: redactValue(error), runId: run.id },
+          retryable ? "attention notification will retry" : "attention notification needs review");
       }
     }
     await this.notifyNativeControlAttention();
@@ -4642,7 +4664,8 @@ export class ControllerService {
         if (!run || run.generation !== feedback.generation) throw new ConnectorError("CONFLICT", "Stale delivery notification", { retryable: false });
         this.assertCurrentDeliveryRun(run);
         const binding = this.runConversation(run);
-        const connector = (binding ? this.connectors.get<MessagingAdapter>(binding.connectorInstanceId) : undefined) ?? this.connectors.list("messaging").find((entry) => this.messagingChannels.has(entry.instance.id)) as MessagingAdapter | undefined;
+        const connector = binding ? this.connectors.get<MessagingAdapter>(binding.connectorInstanceId)
+          : this.connectors.list("messaging").find((entry) => this.messagingChannels.has(entry.instance.id)) as MessagingAdapter | undefined;
         if (!connector) continue;
         const channel = binding?.conversationId ?? this.messagingChannels.get(connector.instance.id)!;
         if (binding && connector.reply) await connector.reply({ channel, threadId: binding.threadId, text: feedback.body }, feedback.id);
@@ -4650,6 +4673,10 @@ export class ControllerService {
         feedback.status = "SENT";
       } catch (error) {
         if (error instanceof ConnectorError && error.code === "CONFLICT") feedback.status = "OBSOLETE";
+        else if (error instanceof ConnectorError && !error.options.retryable) {
+          feedback.status = error.code === "AUTH" || error.code === "PERMANENT" ? "DECLINED" : "NEEDS_REVIEW";
+          this.app.log.warn({ error: redactValue(error), runId: feedback.runId }, "delivery notification needs review");
+        }
         else {
           feedback.failures += 1;
           const delay = error instanceof ConnectorError ? error.options.retryAfterMs : undefined;
@@ -4670,6 +4697,9 @@ export class ControllerService {
     if (!message) return;
     const adapter = this.connectors.list("messaging").find((entry) => entry.instance.id === record.connectorInstanceId) as MessagingAdapter | undefined;
     try {
+      if (record.routeFingerprint !== undefined && record.routeFingerprint !== this.slackRouteFingerprint(record.connectorInstanceId)) {
+        throw new SlackPostUnconfirmed(undefined, "Slack connector route changed after webhook acceptance. Review the original delivery.");
+      }
       if (!adapter) throw new ConnectorError("TEMPORARY", "Messaging connector is not configured", { retryable: true, operation: "ingress" });
       if (!this.messagingPrincipalLinked(adapter.instance.id, message.principalExternalId)) {
         const sent = await this.replyUnauthorized(adapter, message);
@@ -4687,9 +4717,11 @@ export class ControllerService {
     } catch (error) {
       const retryable = error instanceof ConnectorError ? error.options.retryable : !(error instanceof SemanticPolicyError || error instanceof RevisionConflictError);
       const reason = String(redactValue(error instanceof Error ? error.message : "messaging workflow failed")).slice(0, 500);
-      const failed = this.messagingInbox.fail(record.id, reason, retryable);
+      const retryAfterMs = error instanceof ConnectorError ? error.options.retryAfterMs : undefined;
+      const failed = this.messagingInbox.fail(record.id, reason, retryable, retryAfterMs);
       this.app.log.warn({ error: redactValue(error), inboxId: record.id, status: failed.status, attempts: failed.attempts }, "messaging inbox processing failed");
-      if (failed.status === "DEAD_LETTER" && adapter) {
+      if (failed.status === "DEAD_LETTER" && adapter && !(error instanceof SlackPostUnconfirmed) &&
+          !(error instanceof ConnectorError && error.code === "RATE_LIMITED")) {
         try {
           await this.replyToMessage(adapter, message, "Dispatcher could not process this message. The owner can inspect it in the Dashboard dead-letter queue.", `dead-letter:${message.idempotencyKey}`);
         } catch (replyError) {
@@ -5420,11 +5452,15 @@ export class ControllerService {
       if (adapter.instance.kind === "messaging") {
         const messaging = adapter as MessagingAdapter;
         if (!messaging.ingress) return reply.code(409).send({ code: "MESSAGING_INGRESS_UNSUPPORTED" });
+        const routeFingerprint = this.slackRouteFingerprint(messaging.instance.id);
         const ingress = await messaging.ingress(raw, headers).catch((error: unknown) => {
           if (error instanceof ConnectorError && error.code === "CONFLICT" && error.options.operation === "ingress") return undefined;
           throw error;
         });
         if (!ingress) return reply.code(200).send({ accepted: true, duplicate: true });
+        if (routeFingerprint !== this.slackRouteFingerprint(messaging.instance.id)) {
+          return reply.code(409).send({ code: "SLACK_WEBHOOK_ROUTE_CHANGED" });
+        }
         if (ingress.kind === "challenge") return { challenge: ingress.challenge };
         if (ingress.kind === "ignored" || !ingress.message) {
           if (ingress.idempotencyKey) this.messagingInbox.ignore(ingress.idempotencyKey, messaging.instance.id, ingress.ignoredReason ?? "ignored", ingress.delivery);
@@ -5432,6 +5468,7 @@ export class ControllerService {
         }
         const received = this.messagingInbox.receive(ingress.message, {
           credentialRedacted: CREDENTIAL_PATTERN.test(ingress.message.text),
+          ...(routeFingerprint ? { routeFingerprint } : {}),
           ...(ingress.delivery ? { delivery: ingress.delivery } : {}),
         });
         return reply.code(202).send({

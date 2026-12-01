@@ -199,6 +199,14 @@ archived database digest and compares its schema and rows with the target.
 The restore review reads a private snapshot of a prepared target and reports
 identity and state for saved execution and external operations. Both restore
 barriers remain in force. These records do not settle effects after the backup.
+Slack text posting commits a request identity and attempt before HTTP delivery.
+The identity binds the logical notification to its route, credential context
+and message fingerprint. A provider receipt completes the attempt, and an
+explicit rate limit records the next eligible time. Attempts with uncertain
+outcomes remain guarded across restart and appear in the restore review.
+The inbox binds accepted Slack events to their original endpoint and credential
+context before processing. A replacement connector cannot inherit queued
+messages from a different route.
 For a saved GitHub.com push, restore review can check the original repository,
 branches, commit, and Dispatcher marker through the SCM connector. It resolves
 the operator-selected credential only after the saved identity is established

@@ -88,11 +88,12 @@ export function readQuiescentRestoreSource(path: string, identity: string, direc
         db.prepare(`SELECT 1 FROM entities WHERE
           (kind IN ('scm-pr-intent','local-git-delivery','git-push-delivery','native-snapshot-commit','native-snapshot-push')
             AND COALESCE(json_extract(document_json,'$.state'),'UNKNOWN')<>'COMPLETE') OR
+          (kind='slack-post' AND COALESCE(json_extract(document_json,'$.state'),'UNKNOWN')<>'SENT') OR
           (kind='messaging-inbox' AND COALESCE(json_extract(document_json,'$.status'),'UNKNOWN')
             NOT IN ('DONE','IGNORED','DEAD_LETTER')) OR
           (kind='task-publication' AND json_extract(document_json,'$.receipt.state')='TASK_CREATED'
             AND json_extract(document_json,'$.draft.startMode')='dispatch') OR
-          (kind='delivery-feedback' AND COALESCE(json_extract(document_json,'$.status'),'UNKNOWN') NOT IN ('SENT','OBSOLETE'))
+          (kind='delivery-feedback' AND COALESCE(json_extract(document_json,'$.status'),'UNKNOWN') NOT IN ('SENT','OBSOLETE','DECLINED'))
           LIMIT 1`).get()) throw Error("RESTORE_SOURCE_NOT_QUIESCENT");
     return { identity, mainSha256: state.mainSha256, walSha256: state.walSha256, ...(directoryIdentity ? { directoryIdentity } : {}) };
   } finally { db.close(); }

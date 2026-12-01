@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { DispatcherDatabase } from "@dispatcher/persistence";
 import { describe, expect, it, vi } from "vitest";
 import {
   AttentionNotificationPolicy,
@@ -8,6 +9,7 @@ import {
   MessagingIdentityService,
   SecureDashboardLinkIssuer,
   SlackMessagingConnector,
+  SlackPostJournal,
   type SlackConnectorOptions,
 } from "../src/index.js";
 
@@ -15,7 +17,8 @@ const fixedNow = new Date("2026-09-22T12:00:00.000Z");
 const signingSecret = "signing-secret";
 const timestamp = String(Math.floor(fixedNow.getTime() / 1_000));
 
-function connector(fetcher: SlackConnectorOptions["fetch"] = async () => new Response(JSON.stringify({ ok: true, ts: "123.456" }), { status: 200 })): SlackMessagingConnector {
+function connector(fetcher: SlackConnectorOptions["fetch"] = async () => new Response(JSON.stringify({ ok: true, ts: "123.456" }), { status: 200 }),
+  options: Partial<SlackConnectorOptions> = {}): SlackMessagingConnector {
   return new SlackMessagingConnector({
     instance: { id: "slack-main", definitionId: "messaging.slack", kind: "messaging", displayName: "Slack", enabled: true, health: "HEALTHY", revision: 1, updatedAt: fixedNow.toISOString() },
     signingSecretRef: "secret://slack/signing",
@@ -23,6 +26,7 @@ function connector(fetcher: SlackConnectorOptions["fetch"] = async () => new Res
     resolveSecret: async (reference) => reference.endsWith("signing") ? signingSecret : "xoxb-hidden",
     fetch: fetcher,
     clock: () => fixedNow,
+    ...options,
   });
 }
 
@@ -55,6 +59,51 @@ describe("Slack MessagingAdapter v1", () => {
     expect(first).toEqual(duplicate);
     expect(fetcher).toHaveBeenCalledOnce();
     expect(JSON.stringify(first)).not.toContain("xoxb-hidden");
+  });
+
+  it("holds a lost Slack reply after restarting and never retries it on a different route", async () => {
+    const db = new DispatcherDatabase(":memory:");
+    try {
+      const lost = vi.fn(async () => { throw Error("private provider response was lost"); });
+      const adapter = connector(lost, { postJournal: new SlackPostJournal(db) });
+      const message = { channel: "C1", threadId: "99.9", text: "some private text" };
+      await expect(adapter.reply(message, "stable-ack")).rejects.toThrow(/outcome is unknown/i);
+      const freshFetch = vi.fn(async () => new Response(JSON.stringify({ ok: true, ts: "123.456" })));
+      const restarted = connector(freshFetch, { postJournal: new SlackPostJournal(db) });
+      await expect(restarted.reply({ ...message, text: "different generated reply" }, "stable-ack")).rejects.toThrow(/outcome is unknown/i);
+      await expect(restarted.reply({ ...message, channel: "C2" }, "stable-ack")).rejects.toThrow(/changed/i);
+      expect(lost).toHaveBeenCalledOnce();
+      expect(freshFetch).not.toHaveBeenCalled();
+      expect(JSON.stringify(db.listEntities("slack-post"))).not.toContain(message.text);
+    } finally { db.close(); }
+  });
+
+  it("remembers a 429 retry window, stamps the accepted reply, and reuses its saved ID", async () => {
+    const db = new DispatcherDatabase(":memory:");
+    try {
+      let now = fixedNow, limited = true, connectorContext = "initial-config";
+      const fetcher = vi.fn<NonNullable<SlackConnectorOptions["fetch"]>>(async () => limited
+        ? new Response(null, { status: 429, headers: { "Retry-After": "2" } })
+        : new Response(JSON.stringify({ ok: true, ts: "123.456", channel: "C1" })));
+      const make = () => connector(fetcher, { postJournal: new SlackPostJournal(db), clock: () => now,
+        postContext: () => connectorContext });
+      const message = { channel: "C1", threadId: "99.9", text: "Ready" };
+      await expect(make().reply(message, "rate-limit")).rejects.toMatchObject({ code: "RATE_LIMITED" });
+      limited = false;
+      await expect(make().reply(message, "rate-limit")).rejects.toMatchObject({ code: "RATE_LIMITED" });
+      connectorContext = "updated-display-setting";
+      await expect(make().reply({ ...message, channel: "C2" }, "another-post")).rejects.toMatchObject({ code: "RATE_LIMITED" });
+      connectorContext = "initial-config";
+      expect(fetcher).toHaveBeenCalledOnce();
+      now = new Date(now.getTime() + 2_000);
+      expect(await make().reply({ ...message, text: "Freshly rendered" }, "rate-limit")).toEqual({ externalMessageId: "123.456" });
+      expect(await make().reply(message, "rate-limit")).toEqual({ externalMessageId: "123.456" });
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      const body = JSON.parse(String(fetcher.mock.calls[1]?.[1]?.body));
+      expect(body).toMatchObject({ text: "Freshly rendered", thread_ts: "99.9", metadata: {
+        event_type: "dispatcher_message", event_payload: { dispatch_id: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      } });
+    } finally { db.close(); }
   });
 
   it("uploads declared files once in the original thread", async () => {

@@ -10,6 +10,7 @@ export interface MessagingInboxRecord {
   version: 2;
   id: string;
   connectorInstanceId: string;
+  routeFingerprint?: string;
   status: MessagingInboxStatus;
   message?: NormalizedMessage;
   credentialRedacted: boolean;
@@ -100,7 +101,9 @@ export class MessagingInbox {
     return stored === undefined ? undefined : upgrade(id, stored);
   }
 
-  receive(message: NormalizedMessage, input: { credentialRedacted: boolean; delivery?: MessagingDelivery }): { record: MessagingInboxRecord; duplicate: boolean } {
+  receive(message: NormalizedMessage, input: {
+    credentialRedacted: boolean; delivery?: MessagingDelivery; routeFingerprint?: string;
+  }): { record: MessagingInboxRecord; duplicate: boolean } {
     const existing = this.get(message.idempotencyKey);
     if (existing) return { record: this.save(this.withDelivery(existing, input.delivery)), duplicate: true };
     const now = this.now();
@@ -108,6 +111,7 @@ export class MessagingInbox {
       version: 2,
       id: message.idempotencyKey,
       connectorInstanceId: message.connectorInstanceId,
+      ...(input.routeFingerprint ? { routeFingerprint: input.routeFingerprint } : {}),
       status: "RECEIVED",
       message: input.credentialRedacted ? { ...message, text: "[REDACTED]" } : message,
       credentialRedacted: input.credentialRedacted,
@@ -160,16 +164,19 @@ export class MessagingInbox {
     return this.save({ ...rest, status: "DONE", outcome, processedAt: this.now(), ...(replyId ? { replyId } : {}) });
   }
 
-  fail(id: string, error: string, retryable: boolean): MessagingInboxRecord {
+  fail(id: string, error: string, retryable: boolean, retryAfterMs?: number): MessagingInboxRecord {
     const record = this.require(id);
     const rest = omit(record, "claimedBy", "claimedAt");
     const now = this.options.clock();
     if (retryable && record.attempts < this.maxAttempts) {
+      const backoff = backoffDelayMs(record.attempts, this.baseDelayMs, this.maxDelayMs);
+      const delay = typeof retryAfterMs === "number" && Number.isSafeInteger(retryAfterMs) && retryAfterMs >= 0
+        ? Math.max(backoff, retryAfterMs) : backoff;
       return this.save({
         ...rest,
         status: "FAILED",
         lastError: error,
-        nextAttemptAt: new Date(now.getTime() + backoffDelayMs(record.attempts, this.baseDelayMs, this.maxDelayMs)).toISOString(),
+        nextAttemptAt: new Date(now.getTime() + delay).toISOString(),
       });
     }
     const deadLetteredAt = now.toISOString();

@@ -47,7 +47,7 @@ async function setup(options: { realCodex?: boolean; executable?: string; verifi
   const starts: Array<{ providerSessionId?: string; prompt: string; model?:string }> = [];
   const slack: Array<Record<string, unknown>> = [];
   const linear: Array<Record<string, unknown>> = [];
-  const control = { turn: "running" as "running" | "waiting" | "completed" | "failed", ci: "pending" as "pending" | "success" | "failure", slackFailures: 0, ciFailures: 0, prs: 0, pushes: 0, cancellations: 0, now: new Date(), throwStart: false, prState: "open" as "open" | "closed", merged: false, headCommit: "commit-1", pushGate: undefined as Promise<void> | undefined, onStart: undefined as (() => void) | undefined };
+  const control = { turn: "running" as "running" | "waiting" | "completed" | "failed", ci: "pending" as "pending" | "success" | "failure", slackFailures: 0, loseSlackReply: false, ciFailures: 0, prs: 0, pushes: 0, cancellations: 0, now: new Date(), throwStart: false, prState: "open" as "open" | "closed", merged: false, headCommit: "commit-1", pushGate: undefined as Promise<void> | undefined, onStart: undefined as (() => void) | undefined };
   const backend: CodexBackend = { start: (input) => {
     if (control.throwStart) throw Object.assign(new Error("spawn missing-codex ENOENT"),{code:"ENOENT"});
     starts.push({ prompt: input.prompt, ...(input.model?{model:input.model}:{}), ...(input.providerSessionId ? { providerSessionId: input.providerSessionId } : {}) });
@@ -68,6 +68,10 @@ async function setup(options: { realCodex?: boolean; executable?: string; verifi
       if (url.endsWith("/auth.test")) return respond({ ok: true, user_id: "BOT" });
       if (control.slackFailures-- > 0) return respond({ ok: false }, 429);
       slack.push(body);
+      if (control.loseSlackReply) {
+        control.loseSlackReply = false;
+        throw Error("Slack accepted the fixture post but its response was lost");
+      }
       return respond({ ok: true, ts: `200.${slack.length}` });
     }
     if (url.includes("github.invalid")) {
@@ -807,6 +811,43 @@ describe("personal Slack–Linear loop", () => {
     expect(f.run(restored).id).toBe(run.id);
     expect(f.slack.at(-1)).toMatchObject({ channel: "C1", thread_ts: "100.1", text: expect.stringContaining(run.id) });
     expect(restored.database.listEntities("run")).toHaveLength(1);
+  });
+
+  it("holds an accepted dispatch acknowledgement whose Slack response was lost across restart", async () => {
+    const f = await setup();
+    await f.send(f.service, "dispatch", "task dispatch INH-42");
+    await f.service.runBackgroundCycle();
+    f.control.loseSlackReply = true;
+    const run = await f.approve();
+    expect(f.slack.at(-1)).toMatchObject({ channel: "C1", thread_ts: "100.1", text: expect.stringContaining(run.id) });
+    const originalThread = structuredClone(f.slack.filter(message => message.channel === "C1" && message.thread_ts === "100.1"));
+    expect(f.service.database.listEntities("slack-post")).toContainEqual(expect.objectContaining({
+      connectorId: "slack", state: "SENDING", threadId: "100.1",
+    }));
+    await f.service.stop();
+    f.control.now = new Date(f.control.now.getTime() + 60_000);
+    const restored = await f.make();
+    await restored.runBackgroundCycle();
+    expect(f.starts).toHaveLength(1);
+    expect(restored.database.listEntities("run")).toHaveLength(1);
+    expect(f.slack.filter(message => message.channel === "C1" && message.thread_ts === "100.1")).toEqual(originalThread);
+  });
+
+  it("refuses to post through a Slack adapter retained from a replaced configuration", async () => {
+    const f = await setup();
+    const original = f.service.connectors.get("slack") as { reply: (input: { channel: string; text: string }, key: string) => Promise<unknown> };
+    expect((await f.send(f.service, "queued-old-route", "task dispatch INH-42")).statusCode).toBe(202);
+    const config = f.service.configuration.current().config;
+    config.connectors.find(item => item.id === "slack")!.settings!.apiBase = "https://slack-replaced.invalid/api";
+    const pending = f.service.configuration.buildPlan(config, "fixture", "cli");
+    f.service.configuration.applyPlan(pending.id, { confirmed: true });
+    await expect(original.reply({ channel: "C-alert", text: "old routing" }, "old-slack-adapter"))
+      .rejects.toThrow("Slack connector configuration changed");
+    await f.service.runBackgroundCycle();
+    expect(f.service.database.getEntity("messaging-inbox", "slack:queued-old-route")).toMatchObject({ status: "DEAD_LETTER" });
+    expect(f.starts).toHaveLength(0);
+    expect(f.slack).toHaveLength(0);
+    expect(f.service.database.listEntities("slack-post")).toHaveLength(0);
   });
 
   it("requires operator permission for waiting-user replies and rejects a stale run generation", async () => {

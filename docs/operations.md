@@ -346,6 +346,14 @@ It prints no notification bodies or configuration. The command stops with
 `RESTORE_REVIEW_LIMIT` if a category exceeds 1,000 records or a projected
 field exceeds the review limit. Use the archived data for further analysis.
 
+Outgoing Slack text posts record a durable attempt before sending. A Slack
+429 response saves the retry time for that configured Slack route. If the response is lost, Dispatcher keeps
+the post unresolved and holds repeated attempts across Controller restarts.
+`restore --review` lists pending Slack post IDs and states. For the standard
+Slack endpoint, use the post ID to locate its `dispatcher_message` metadata
+when comparing the record with the original conversation. Message text and
+credentials are excluded from the record.
+
 To check an existing GitHub pull request for a saved run, add
 `--github-run <run-id> --credential-ref secret://github/recovery` to
 `restore --review`. Use a configured GitHub credential with read access
