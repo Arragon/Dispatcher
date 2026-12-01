@@ -5,7 +5,7 @@ import { backup, DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import {acquireInstanceLock} from "./instance-lock.js";
 import { DispatcherDatabase, migrations } from "./index.js";
-import { assertDatabaseSchema, databaseWriterProtocol, DATABASE_ARCHIVE_KIND, DATABASE_ARCHIVE_MARKER, DatabaseCompatibilityError, hasTable, RESTORE_BARRIER_KIND, restoreReconciliationRequired } from "./database-compatibility.js";
+import { assertDatabaseLocationOperational, assertDatabaseOperational, assertDatabaseSchema, databaseWriterProtocol, DATABASE_ARCHIVE_KIND, DATABASE_ARCHIVE_MARKER, DatabaseCompatibilityError, hasTable, RESTORE_BARRIER_KIND, restoreReconciliationRequired } from "./database-compatibility.js";
 
 export interface BackupInventory {tasks:number;runs:number;sessions:number;evidence:number;pendingOutbox:number;unresolvedCommands:number;}
 export interface DispatcherBackupManifest {version:1;databaseFile:"dispatcher.sqlite";capturedAt:string;schemaVersion:number;bytes:number;sha256:string;inventory:BackupInventory;}
@@ -83,16 +83,63 @@ function newDirectory(path:string):string {
 }
 function syncFile(path:string):void {const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW);try{fsyncSync(fd);}finally{closeSync(fd);}}
 function syncDirectory(path:string):void {const fd=openSync(path,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);try{fsyncSync(fd);}finally{closeSync(fd);}}
-export async function createDispatcherBackup(sourcePath:string,bundlePath:string):Promise<DispatcherBackupManifest> {
-  const source=resolve(sourcePath),fd=regular(source,MAX_DATABASE_BYTES);let db:DatabaseSync|undefined;
+function onlineBackupSourceIdentity(source: string): Array<{ dev: bigint; ino: bigint }> {
+  assertDatabaseLocationOperational(source);
+  if (lstatSync(source + "-journal", { throwIfNoEntry: false })) fail("ONLINE_BACKUP_WAL_REQUIRED");
+  return ["", "-wal", "-shm"].map(suffix => {
+    const file = lstatSync(source + suffix, { bigint: true, throwIfNoEntry: false });
+    if (!file) fail(suffix ? "ONLINE_BACKUP_WAL_REQUIRED" : "BACKUP_FILE_CHANGED");
+    if (!file.isFile() || file.nlink !== 1n || file.size > BigInt(MAX_DATABASE_BYTES)) {
+      fail(suffix ? "ONLINE_BACKUP_SIDECAR_UNSAFE" : "BACKUP_FILE_INVALID");
+    }
+    return { dev: file.dev, ino: file.ino };
+  });
+}
+
+export async function createDispatcherBackup(
+  sourcePath: string,
+  bundlePath: string,
+  options: { online?: boolean } = {},
+): Promise<DispatcherBackupManifest> {
+  const source = resolve(sourcePath);
+  const onlineIdentity = options.online ? onlineBackupSourceIdentity(source) : undefined;
+  // A raw close on a live inode can release SQLite locks held by this process.
+  const fd = onlineIdentity ? undefined : regular(source, MAX_DATABASE_BYTES);
+  const assertOnlineIdentity = () => {
+    if (!isDeepStrictEqual(onlineBackupSourceIdentity(source), onlineIdentity)) fail("BACKUP_FILE_CHANGED");
+  };
+  let db: DatabaseSync | undefined;
   try{
-    db=new DatabaseSync(source,{readOnly:true,timeout:5000});const original=fstatSync(fd),current=lstatSync(source);if(current.isSymbolicLink()||current.dev!==original.dev||current.ino!==original.ino)fail("BACKUP_FILE_CHANGED");inspect(db);
+    db = new DatabaseSync(source, { readOnly: true, timeout: 5000 });
+    if (fd === undefined) {
+      // Pin committed pages so concurrent writers cannot keep restarting the backup.
+      db.exec("BEGIN");
+      assertDatabaseOperational(db);
+      if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal") fail("ONLINE_BACKUP_WAL_REQUIRED");
+      assertDatabaseSchema(db, migrations);
+      if (!hasTable(db, "schema_migrations")) fail("DATABASE_SCHEMA_UNSUPPORTED");
+      const pageCount = Number(db.prepare("PRAGMA page_count").get()?.page_count);
+      const pageSize = Number(db.prepare("PRAGMA page_size").get()?.page_size);
+      if (pageCount * pageSize > MAX_DATABASE_BYTES) fail("BACKUP_FILE_INVALID");
+      assertOnlineIdentity();
+    } else {
+      const original = fstatSync(fd);
+      const current = lstatSync(source);
+      if (current.isSymbolicLink() || current.dev !== original.dev || current.ino !== original.ino) {
+        fail("BACKUP_FILE_CHANGED");
+      }
+      inspect(db);
+    }
     const directory=newDirectory(bundlePath),target=join(directory,"dispatcher.sqlite");writeFileSync(join(directory,DATABASE_ARCHIVE_MARKER),'{"version":1}\n',{flag:"wx",mode:0o600});syncFile(join(directory,DATABASE_ARCHIVE_MARKER));syncDirectory(directory);const targetFd=openSync(target,"wx",0o600);closeSync(targetFd);
     await backup(db,target);
+    if (fd === undefined) {
+      assertOnlineIdentity();
+      db.exec("ROLLBACK");
+    }
     const snapshot=new DatabaseSync(target);try{const writerProtocol=databaseWriterProtocol(snapshot);snapshot.function("dispatcher_writer_protocol",{deterministic:true},()=>writerProtocol);snapshot.prepare("INSERT OR REPLACE INTO entities(kind,id,document_json,updated_at) VALUES (?,?,?,?)").run(DATABASE_ARCHIVE_KIND,"active",'{"version":1}',new Date().toISOString());snapshot.exec("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;");}finally{snapshot.close();}
     const state=inspectDispatcherDatabase(target);if(!state.integrity)fail("BACKUP_INTEGRITY_FAILED");const snapshotFd=regular(target,MAX_DATABASE_BYTES);let fingerprint:{sha256:string;bytes:number};try{fingerprint=digest(snapshotFd);}finally{closeSync(snapshotFd);}
     const manifest:DispatcherBackupManifest={version:1,databaseFile:"dispatcher.sqlite",capturedAt:new Date().toISOString(),schemaVersion:state.schemaVersion,...fingerprint,inventory:state.inventory};syncFile(target);writeFileSync(join(directory,"manifest.json"),JSON.stringify(manifest,null,2)+"\n",{flag:"wx",mode:0o600});syncFile(join(directory,"manifest.json"));syncDirectory(directory);syncDirectory(dirname(directory));return manifest;
-  }finally{db?.close();closeSync(fd);}
+  }finally{db?.close();if(fd!==undefined)closeSync(fd);}
 }
 function readManifest(path:string):DispatcherBackupManifest {
   const fd=regular(path,64*1024);let value:unknown;try{const size=fstatSync(fd).size,bytes=Buffer.alloc(size);let count=0;while(count<size){const read=readSync(fd,bytes,count,size-count,count);if(!read)fail("BACKUP_MANIFEST_INVALID");count+=read;}if(fstatSync(fd).size!==size)fail("BACKUP_MANIFEST_INVALID");value=JSON.parse(bytes.toString("utf8"));}finally{closeSync(fd);}

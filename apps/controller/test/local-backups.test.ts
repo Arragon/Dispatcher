@@ -3,6 +3,7 @@ import {createHash} from "node:crypto";
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
+import {DatabaseSync} from "node:sqlite";
 import {fileURLToPath} from "node:url";
 import {afterEach,describe,expect,it} from "vitest";
 import {DispatcherDatabase,migrations,inspectDispatcherDatabase,acquireInstanceLock} from "@dispatcher/persistence";
@@ -43,4 +44,100 @@ describe("offline database backup and restore preparation",()=>{
   const preview=run(["restore","--bundle",bundle,"--target-data-dir",target]);expect(preview.status,preview.stderr.toString()).toBe(0);expect(JSON.parse(preview.stdout.toString())).toMatchObject({applied:false,reconciliationRequired:true});expect(existsSync(target)).toBe(false);
   const execute=run(["restore","--bundle",bundle,"--target-data-dir",target,"--execute","--confirm"]);expect(execute.status,execute.stderr.toString()).toBe(0);expect(JSON.parse(execute.stdout.toString())).toMatchObject({applied:true,reconciliationRequired:true});
  });
+});
+
+describe("online database backup", () => {
+  it("backs up committed WAL records through the CLI while a local writer owns the database", () => {
+    const directory = root();
+    const source = join(directory, "dispatcher.sqlite");
+    const bundle = join(root(), "bundle");
+    const restored = join(root(), "restored");
+    const lock = acquireInstanceLock(directory);
+    const writer = new DispatcherDatabase(source);
+    try {
+      writer.checkpoint();
+      writer.saveEntity("fixture", "committed", { value: "committed in WAL" });
+      writer.handle.exec("BEGIN IMMEDIATE");
+      writer.saveEntity("fixture", "uncommitted", { value: "do not include" });
+
+      const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+      const result = spawnSync(
+        process.execPath,
+        ["--import", "tsx", cli, "backup", "--online", "--data-dir", directory, "--out", bundle],
+        { encoding: "utf8", timeout: 5000 },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        scope: "database-only",
+        manifest: { sha256: hash(join(bundle, "dispatcher.sqlite")) },
+      });
+
+      writer.handle.exec("ROLLBACK");
+      writer.saveEntity("fixture", "later", { value: "written after backup" });
+      expect(restoreLocalDatabase(bundle, restored, { execute: true, confirmed: true }))
+        .toMatchObject({ applied: true, reconciliationRequired: true });
+      const restoredPath = join(restored, "dispatcher.sqlite");
+      const copy = new DatabaseSync(restoredPath, { readOnly: true });
+      try {
+        const rows = copy.prepare("SELECT id, document_json FROM entities WHERE kind='fixture'").all();
+        expect(rows).toEqual([{ id: "committed", document_json: '{"value":"committed in WAL"}' }]);
+      } finally {
+        copy.close();
+      }
+      expect(() => new DispatcherDatabase(restoredPath))
+        .toThrowError(expect.objectContaining({ code: "RESTORE_RECONCILIATION_REQUIRED" }));
+    } finally {
+      writer.close();
+      lock.release();
+    }
+  });
+
+  it("rejects a restore-pending source before creating an online archive", async () => {
+    const f = fixture();
+    const bundle = join(root(), "bundle");
+    writeFileSync(f.path + ".restore-pending", '{"version":1}');
+    await expect(createLocalDatabaseBackup(f.directory, bundle, { online: true }))
+      .rejects.toMatchObject({ code: "RESTORE_RECONCILIATION_REQUIRED" });
+    expect(existsSync(bundle)).toBe(false);
+  });
+
+  it("preserves the caller's SQLite write lock when backing up in the same process", async () => {
+    const directory = root();
+    const source = join(directory, "dispatcher.sqlite");
+    const writer = new DispatcherDatabase(source);
+    try {
+      writer.handle.exec("BEGIN IMMEDIATE");
+      await createLocalDatabaseBackup(directory, join(root(), "bundle"), { online: true });
+      const competitor = spawnSync(process.execPath, ["-e", `
+        const {DatabaseSync} = require("node:sqlite");
+        const db = new DatabaseSync(process.argv[1], {timeout: 0});
+        try { db.exec("BEGIN IMMEDIATE"); }
+        catch (error) { if (error.errcode !== 5) throw error; console.log("SQLITE_BUSY"); }
+        finally { db.close(); }
+      `, source], { encoding: "utf8", timeout: 5000 });
+      expect(competitor.status, competitor.stderr).toBe(0);
+      expect(competitor.stdout.trim()).toBe("SQLITE_BUSY");
+      writer.handle.exec("ROLLBACK");
+    } finally {
+      writer.close();
+    }
+  });
+
+  it("rejects an online switch in place of the required destination", () => {
+    const directory = root(), workingDirectory = root();
+    const writer = new DispatcherDatabase(join(directory, "dispatcher.sqlite"));
+    try {
+      const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+      const result = spawnSync(
+        process.execPath,
+        ["--import", import.meta.resolve("tsx"), cli, "backup", "--data-dir", directory, "--out", "--online"],
+        { cwd: workingDirectory, encoding: "utf8", timeout: 5000 },
+      );
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("Use backup --data-dir");
+      expect(existsSync(join(workingDirectory, "--online"))).toBe(false);
+    } finally {
+      writer.close();
+    }
+  });
 });

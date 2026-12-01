@@ -177,7 +177,9 @@ migration, journal recovery, lease restoration or provider work occurs. A busy,
 changed, future-schema or restore/archive source stays unresolved. Reports use
 aggregate metadata and never establish execution readiness.
 The offline database backup CLI shares that stable-copy reader while holding
-directory ownership. It reuses the existing archive/checksum/restore functions:
+directory ownership. Online backup instead uses a separate read-only SQLite
+connection and a WAL read transaction to capture one committed view while the
+Controller keeps its directory lock. Both modes use the same archive format:
 preview creates no target, execution prepares only a new directory behind both
 restore barriers. Credentials and native provider storage stay outside this
 database-only artifact; no reconciliation or runtime activation is implied.

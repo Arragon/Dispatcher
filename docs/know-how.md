@@ -237,6 +237,9 @@
 - Backup archives and restored databases intentionally refuse live startup.
   Archive and restore-pending markers must not be removed to force recovery;
   reconcile provider/Run receipts before authorizing any replay.
+- When backing up a running Controller, rely on SQLite to read the database
+  and WAL in one transaction. Copying the files independently can miss
+  committed data, and an unpinned backup can restart as writers commit.
 
 - The frozen architecture/roadmap dated 2026-09-15 is authoritative over the
   tracker. Tracker differences are reconciled to the document, not vice versa.

@@ -185,8 +185,23 @@ async function main(): Promise<void> {
   else if(command==="runtime-contract")console.log(JSON.stringify({releaseAdmissionVersion:SERVICE_RELEASE_ADMISSION_VERSION,scope:"controller-release-startup"}));
   else if(command==="doctor")await doctor(args);
   else if(command==="backup"){
-    const out=flag(args,"--out");if(!out)throw Error("Use backup --data-dir <directory> --out <new-bundle-directory>");
-    console.log(JSON.stringify(await createLocalDatabaseBackup(dataDirectory(args),out),null,2));
+    const out = flag(args, "--out");
+    const source = flag(args, "--data-dir");
+    if (!out || out.startsWith("--") || args.includes("--data-dir") && (!source || source.startsWith("--"))) {
+      throw Error("Use backup --data-dir <directory> --out <new-bundle-directory> [--online]");
+    }
+    try {
+      const result = await createLocalDatabaseBackup(dataDirectory(args), out, { online: args.includes("--online") });
+      console.log(JSON.stringify(result, null, 2));
+    } catch (error) {
+      if (error instanceof Error && error.message === "ONLINE_BACKUP_WAL_REQUIRED") {
+        throw Error(
+          "ONLINE_BACKUP_WAL_REQUIRED: use --online with a running Controller, or omit it for a stopped Controller.",
+          { cause: error },
+        );
+      }
+      throw error;
+    }
   }
   else if(command==="restore"){
     const bundle=flag(args,"--bundle"),target=flag(args,"--target-data-dir");if(!bundle||!target)throw Error("Use restore --bundle <directory> --target-data-dir <new-directory> [--execute --confirm]");

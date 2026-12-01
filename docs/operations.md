@@ -270,20 +270,26 @@ to diagnose early failure. Existing six/eight-argument file-stream definitions
 remain inspectable with bounded redacted tail; replacing them requires upgrade.
 Native Runner stream retention and real host drills retain their own Gates.
 
-## Offline database backup and restore preparation
+## Database backup and restore preparation
 
-Stop the owning Controller before backup. These commands capture only SQLite
-data, with private archive permissions and checksum/inventory verification;
-Keychain/encrypted SecretStore files and provider native homes are separate.
+Use `--online` to back up a running Controller on the same host. Omit it
+when the Controller is stopped. Both modes capture SQLite data in a new
+private bundle and verify its contents. Back up credentials and provider
+native homes separately.
 
 ```bash
+pnpm dispatcher -- backup --online --data-dir /absolute/data --out /absolute/new-backup-bundle
 pnpm dispatcher -- backup --data-dir /absolute/data --out /absolute/new-backup-bundle
 pnpm dispatcher -- restore --bundle /absolute/new-backup-bundle --target-data-dir /absolute/new-restored-data
 pnpm dispatcher -- restore --bundle /absolute/new-backup-bundle --target-data-dir /absolute/new-restored-data --execute --confirm
 ```
 
-Backup holds the data-directory lock and inspects a stable private main/WAL copy,
-each capped at 2 GiB, preserving source bytes and schema. Restore defaults to
+Online backup captures one consistent view of committed changes. If the
+Controller is stopped or SQLite's WAL files are unavailable, use the
+offline command. A completed bundle contains `manifest.json`. If a
+backup fails before writing it, use a new destination for the retry.
+Offline backup holds the data-directory lock and inspects a stable private
+main/WAL copy, each capped at 2 GiB. Restore defaults to
 preview, rejects an existing target, and execution preserves both filesystem and
 database reconciliation barriers. Only its new staging copy may upgrade schema.
 It never downgrades or removes source triggers. A target won by another owner is
