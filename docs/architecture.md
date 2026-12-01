@@ -204,6 +204,10 @@ The identity binds the logical notification to its route, credential context
 and message fingerprint. A provider receipt completes the attempt, and an
 explicit rate limit records the next eligible time. Attempts with uncertain
 outcomes remain guarded across restart and appear in the restore review.
+The owner can reconcile an uncertain live post by reading its original Slack
+conversation with the configured bot credential. A matching bot identity,
+message marker, thread and content hash settle only the same saved attempt.
+The reconciliation does not change task or run state.
 The inbox binds accepted Slack events to their original endpoint and credential
 context before processing. A replacement connector cannot inherit queued
 messages from a different route.

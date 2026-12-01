@@ -34,13 +34,17 @@ export class SlackPostUnconfirmed extends ConnectorError {
 export class SlackPostJournal {
   constructor(private readonly db: DispatcherDatabase) {}
 
+  read(id: string): PostRecord | undefined {
+    return this.db.getEntity(SLACK_POST_KIND, id) as unknown as PostRecord | undefined;
+  }
+
   private rateLimit(rateKey: string): number {
     const limit = this.db.getEntity(SLACK_POST_RATE_KIND, rateKey) as { retryAt?: number } | undefined;
     return limit?.retryAt !== undefined && Number.isSafeInteger(limit.retryAt) ? limit.retryAt : 0;
   }
 
   receipt(identity: PostIdentity, now: number): string | undefined {
-    const stored = this.db.getEntity(SLACK_POST_KIND, identity.id) as unknown as PostRecord | undefined;
+    const stored = this.read(identity.id);
     let notBefore = this.rateLimit(identity.rateKey);
     if (stored !== undefined) {
       if (stored?.version !== 1 || stored.id !== identity.id || stored.connectorId !== identity.connectorId ||
@@ -76,7 +80,7 @@ export class SlackPostJournal {
 
   finish(identity: PostIdentity, attemptId: string, outcome: Exclude<PostOutcome, { state: "SENDING" }> | undefined, now: number) {
     this.db.transaction(() => {
-      const stored = this.db.getEntity(SLACK_POST_KIND, identity.id) as unknown as PostRecord | undefined;
+      const stored = this.read(identity.id);
       if (stored?.state !== "SENDING" || stored.attemptId !== attemptId ||
           stored.routeHash !== identity.routeHash || stored.requestHash !== identity.requestHash) {
         throw new SlackPostUnconfirmed(identity.id);

@@ -32,7 +32,7 @@ afterEach(async () => {
   }
 });
 
-async function setup(options: { realCodex?: boolean; executable?: string; verificationFails?: boolean; doneOnCiPassed?: boolean; secondProfile?: boolean; model?:string } = {}) {
+async function setup(options: { realCodex?: boolean; executable?: string; verificationFails?: boolean; doneOnCiPassed?: boolean; secondProfile?: boolean; model?:string; standardSlack?: boolean } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "dispatcher-personal-loop-"));
   const fixture = { directory, services: [] as ControllerService[] };
   fixtures.push(fixture);
@@ -46,6 +46,9 @@ async function setup(options: { realCodex?: boolean; executable?: string; verifi
   execFileSync("git", ["-C", root, "commit", "-m", "fixture"]);
   const starts: Array<{ providerSessionId?: string; prompt: string; model?:string }> = [];
   const slack: Array<Record<string, unknown>> = [];
+  const slackReads: URL[] = [];
+  const slackApi = options.standardSlack ? "https://slack.com/api" : "https://slack.invalid/api";
+  let slackMessageBot = "B123";
   const linear: Array<Record<string, unknown>> = [];
   const control = { turn: "running" as "running" | "waiting" | "completed" | "failed", ci: "pending" as "pending" | "success" | "failure", slackFailures: 0, loseSlackReply: false, ciFailures: 0, prs: 0, pushes: 0, cancellations: 0, now: new Date(), throwStart: false, prState: "open" as "open" | "closed", merged: false, headCommit: "commit-1", pushGate: undefined as Promise<void> | undefined, onStart: undefined as (() => void) | undefined };
   const backend: CodexBackend = { start: (input) => {
@@ -64,8 +67,20 @@ async function setup(options: { realCodex?: boolean; executable?: string; verifi
       linear.push(body);
       return respond({ data: { issueUpdate: { success: true, issue: { id: "linear-1", updatedAt: `r${linear.length + 1}` } }, commentCreate: { success: true } } });
     }
-    if (url.includes("slack.invalid")) {
-      if (url.endsWith("/auth.test")) return respond({ ok: true, user_id: "BOT" });
+    if (url.startsWith(slackApi + "/")) {
+      if (url.endsWith("/auth.test")) return respond({ ok: true, user_id: "BOT", bot_id: "B123" });
+      if (url.includes("/conversations.")) {
+        const request = new URL(url);
+        slackReads.push(request);
+        const messages = slack.flatMap((post, index) => {
+          const ts = `200.${index + 1}`;
+          return post.channel === request.searchParams.get("channel") &&
+            (post.thread_ts ?? null) === request.searchParams.get("ts") &&
+            ts === request.searchParams.get("oldest")
+            ? [{ type: "message", bot_id: slackMessageBot, ts, ...post }] : [];
+        });
+        return respond({ ok: true, messages });
+      }
       if (control.slackFailures-- > 0) return respond({ ok: false }, 429);
       slack.push(body);
       if (control.loseSlackReply) {
@@ -97,7 +112,7 @@ async function setup(options: { realCodex?: boolean; executable?: string; verifi
   const config = (await service.app.inject({ headers: OWNER, method: "GET", url: "/api/config" })).json().config as DispatcherConfig;
   config.connectors = [
     { id: "linear", definitionId: "task.linear", kind: "task", displayName: "Linear", enabled: true, credentialRef: "secret://linear/token", settings: { webhookSecretRef: "secret://linear/webhook", repository: "acme/repo", endpoint: "https://linear.invalid/graphql", statusIds: { REVIEW: "in-review", DONE: "done" } } },
-    { id: "slack", definitionId: "messaging.slack", kind: "messaging", displayName: "Slack", enabled: true, credentialRef: "secret://slack/bot", settings: { signingSecretRef: "secret://slack/signing", alertChannel: "C-alert", apiBase: "https://slack.invalid/api" } },
+    { id: "slack", definitionId: "messaging.slack", kind: "messaging", displayName: "Slack", enabled: true, credentialRef: "secret://slack/bot", settings: { signingSecretRef: "secret://slack/signing", alertChannel: "C-alert", apiBase: slackApi } },
     { id: "github", definitionId: "scm.github", kind: "scm", displayName: "GitHub", enabled: true, credentialRef: "secret://github/token", settings: { apiBase: "https://github.invalid", doneOnCiPassed: options.doneOnCiPassed ?? false } },
   ];
   config.agentProfiles = [{ id: "orion", alias: "Orion", provider: "codex", runnerId: "local", settings: { codexHome: join(directory, "profile"), ...(options.model?{model:options.model}:{}), ...(options.executable ? { executable: options.executable } : {}) } }];
@@ -122,7 +137,9 @@ async function setup(options: { realCodex?: boolean; executable?: string; verifi
     await target.runBackgroundCycle();
     return target.database.listEntities<JsonValue>("run")[0] as unknown as Run;
   };
-  return { service, control, starts, slack, linear, taskId, send, approve, make, task: (target = service) => target.database.getCanonicalTask<Task>(taskId)!.document, run: (target = service) => target.database.listEntities<JsonValue>("run")[0] as unknown as Run };
+  return { service, control, starts, slack, slackReads, setSlackMessageBot: (id: string) => { slackMessageBot = id; },
+    linear, taskId, send, approve, make, task: (target = service) => target.database.getCanonicalTask<Task>(taskId)!.document,
+    run: (target = service) => target.database.listEntities<JsonValue>("run")[0] as unknown as Run };
 }
 
 it("isolates personal-loop quota reads with abort-aware fixture responses",async()=>{
@@ -831,6 +848,69 @@ describe("personal Slack–Linear loop", () => {
     expect(f.starts).toHaveLength(1);
     expect(restored.database.listEntities("run")).toHaveLength(1);
     expect(f.slack.filter(message => message.channel === "C1" && message.thread_ts === "100.1")).toEqual(originalThread);
+  });
+
+  it("reconciles an accepted Slack acknowledgement after restart and reuses it on inbox retry", async () => {
+    const f = await setup({ standardSlack: true });
+    await f.send(f.service, "dispatch", "task dispatch INH-42");
+    await f.service.runBackgroundCycle();
+    f.control.loseSlackReply = true;
+    const run = await f.approve();
+    const messageId = `200.${f.slack.length}`;
+    const acknowledgement = f.slack.at(-1)!;
+    const threadPosts = () => f.slack.filter(post => post.channel === "C1" && post.thread_ts === "100.1");
+    const originalThread = structuredClone(threadPosts());
+    await f.service.stop();
+    const restarted = await f.make();
+    const list = "/api/connectors/slack/slack-posts";
+    const listed = await restarted.app.inject({ method: "GET", url: list, headers: OWNER });
+    expect(listed.statusCode, listed.body).toBe(200);
+    expect(listed.json()).toEqual({ posts: [{
+      id: expect.stringMatching(/^[a-f0-9]{64}$/), channel: "C1", threadId: "100.1", attemptedAt: expect.any(String),
+    }], nextAfter: null });
+    const [{ id }] = listed.json().posts as [{ id: string }];
+    const url = `${list}/${id}/reconcile`;
+    const request = { method: "POST" as const, url, payload: { messageId } };
+    expect((await restarted.app.inject(request)).statusCode).toBe(401);
+    expect(f.slackReads).toHaveLength(0);
+
+    const reconcile = async () => {
+      const response = await restarted.app.inject({ ...request, headers: OWNER });
+      expect(response.statusCode, response.body).toBe(200);
+      return response.json();
+    };
+    f.setSlackMessageBot("B456");
+    expect(await reconcile()).toEqual({ state: "unconfirmed" });
+    f.setSlackMessageBot("B123");
+    const originalText = acknowledgement.text;
+    acknowledgement.text = "edited after Slack accepted the post";
+    expect(await reconcile()).toEqual({ state: "unconfirmed" });
+    acknowledgement.text = originalText;
+    expect(restarted.database.getEntity("slack-post", id)).toMatchObject({ state: "SENDING" });
+    expect(await reconcile()).toEqual({ state: "recorded", messageId });
+    expect(f.slackReads).toHaveLength(3);
+    expect(f.slackReads[0]!.pathname).toBe("/api/conversations.replies");
+    expect(Object.fromEntries(f.slackReads[0]!.searchParams)).toMatchObject({
+      channel: "C1", ts: "100.1", oldest: messageId, latest: messageId, include_all_metadata: "true",
+    });
+    expect(await reconcile()).toEqual({ state: "already-recorded", messageId });
+    expect(f.slackReads).toHaveLength(3);
+    expect((await restarted.app.inject({ method: "GET", url: list, headers: OWNER })).json())
+      .toEqual({ posts: [], nextAfter: null });
+
+    const deadLetters = restarted.database.listDeadLetters<JsonValue>();
+    expect(deadLetters).toEqual([expect.objectContaining({ source: "inbox", connectorInstanceId: "slack" })]);
+    const dead = deadLetters[0]!;
+    const retried = await restarted.app.inject({
+      method: "POST", url: `/api/connectors/dead-letters/${encodeURIComponent(dead.id)}/retry`, headers: OWNER,
+    });
+    expect(retried.statusCode, retried.body).toBe(200);
+    await restarted.runBackgroundCycle();
+    expect(restarted.database.getEntity("messaging-inbox", dead.sourceId.slice("messaging-inbox:".length)))
+      .toMatchObject({ status: "DONE", replyId: messageId });
+    expect(f.run(restarted).id).toBe(run.id);
+    expect(f.starts).toHaveLength(1);
+    expect(threadPosts()).toEqual(originalThread);
   });
 
   it("resumes once and retries only the queued resource recovery reply after a Slack limit and restart", async () => {

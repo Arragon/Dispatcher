@@ -347,12 +347,25 @@ It prints no notification bodies or configuration. The command stops with
 field exceeds the review limit. Use the archived data for further analysis.
 
 Outgoing Slack text posts record a durable attempt before sending. A Slack
-429 response saves the retry time for that configured Slack route. If the response is lost, Dispatcher keeps
-the post unresolved and holds repeated attempts across Controller restarts.
-`restore --review` lists pending Slack post IDs and states. For the standard
-Slack endpoint, use the post ID to locate its `dispatcher_message` metadata
-when comparing the record with the original conversation. Message text and
-credentials are excluded from the record.
+429 response saves the retry time for that configured Slack route. If the
+response is lost, Dispatcher holds repeated attempts across Controller restarts.
+On the running Controller, use the owner-authenticated
+`GET /api/connectors/<id>/slack-posts` to find the unresolved post's ID,
+channel, thread and approximate send time. Follow `nextAfter` with `?after=<id>`
+if needed. Copy the Slack message link from the original conversation.
+A link ending in `/p1727006400000123` represents message ID
+`1727006400.000123`. Send this ID as `{"messageId":"1727006400.000123"}` to
+`POST /api/connectors/<id>/slack-posts/<post-id>/reconcile`.
+
+The lookup uses the existing configured bot token against the standard Slack
+endpoint. The token needs history access to the original channel or thread and
+access to the message metadata. Dispatcher verifies the bot, message timestamp,
+thread, `dispatcher_message` marker and saved content hash before recording the
+receipt. A changed configuration, edited message or insufficient access leaves
+the delivery unconfirmed. A recorded receipt can be reused when retrying the
+related dispatch from the Dashboard dead-letter queue. The lookup itself sends
+no message and restarts no Run. `restore --review` lists pending posts in a
+prepared copy. Message text and credentials are excluded from both reports.
 When a resource probe resumes a Run, the original Slack thread notification
 is queued with the recovery. A Slack limit delays the notification and its
 retry survives Controller restart. If the thread's connector changes, the

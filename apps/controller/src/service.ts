@@ -166,6 +166,7 @@ import {
   SlackMessagingConnector,
   SlackPostJournal,
   SlackPostUnconfirmed,
+  SLACK_POST_KIND,
   MessagingIdentityService,
   ConversationBindingService,
   AttentionNotificationPolicy,
@@ -639,7 +640,12 @@ export class ControllerService {
 
   constructor(readonly options: ControllerOptions) {
     const logger = createLogger({ level: process.env.LOG_LEVEL ?? "info" },options.logDestination);
-    this.app = fastify({ loggerInstance: logger as unknown as FastifyBaseLogger, ajv: {customOptions:{coerceTypes:false,removeAdditional:false}} });
+    this.app = fastify({
+      loggerInstance: logger as unknown as FastifyBaseLogger,
+      ajv: { customOptions: { coerceTypes: false, removeAdditional: false } },
+      // Messaging dead-letter IDs include a delivery identifier and timestamp.
+      routerOptions: { maxParamLength: 256 },
+    });
     this.database = new DispatcherDatabase(join(options.dataDirectory, "dispatcher.sqlite"));
     // Schema support is not native execution authority. Only this Controller
     // qualifies its exact unbound start journal or explicit provider read-only managed records.
@@ -5456,6 +5462,35 @@ export class ControllerService {
     this.app.post<{ Params: { id: string } }>("/api/connectors/:id/test", async (request, reply) => {
       if(!this.connectors.get(request.params.id))return reply.code(404).send({code:"CONNECTOR_NOT_FOUND"});return {probe:redactValue(await this.probeConnector(request.params.id))};
     });
+    this.app.get<{ Params: { id: string }; Querystring: { after?: string } }>("/api/connectors/:id/slack-posts", {
+      schema: { querystring: { type: "object", additionalProperties: false, properties: { after: { type: "string", pattern: "^[a-f0-9]{64}$" } } } },
+    }, async (request, reply) => {
+      if (!(this.connectors.get(request.params.id) instanceof SlackMessagingConnector)) {
+        return reply.code(404).send({ code: "CONNECTOR_NOT_FOUND" });
+      }
+      const posts = this.database.handle.prepare(`
+        SELECT id, json_extract(document_json,'$.channel') AS channel,
+          json_extract(document_json,'$.threadId') AS threadId, updated_at AS attemptedAt
+        FROM entities
+        WHERE kind=? AND id>? AND json_extract(document_json,'$.connectorId')=?
+          AND json_extract(document_json,'$.state')='SENDING'
+        ORDER BY id LIMIT 101
+      `).all(SLACK_POST_KIND, request.query.after ?? "", request.params.id);
+      const page = posts.slice(0, 100);
+      return { posts: page, nextAfter: posts.length > page.length ? page.at(-1)?.id : null };
+    });
+    this.app.post<{ Params: { id: string; postId: string }; Body: { messageId: string } }>(
+      "/api/connectors/:id/slack-posts/:postId/reconcile", {
+        schema: {
+          params: { type: "object", required: ["id", "postId"], properties: { id: { type: "string" }, postId: { type: "string", pattern: "^[a-f0-9]{64}$" } } },
+          body: { type: "object", additionalProperties: false, required: ["messageId"], properties: { messageId: { type: "string", pattern: "^[0-9]{1,20}\\.[0-9]{1,12}$" } } },
+        },
+      }, async (request, reply) => {
+        const connector = this.connectors.get(request.params.id);
+        if (!(connector instanceof SlackMessagingConnector)) return reply.code(404).send({ code: "CONNECTOR_NOT_FOUND" });
+        return connector.reconcilePost(request.params.postId, request.body.messageId);
+      },
+    );
     this.app.post("/api/connectors/projections/drain", async () => this.drainProjections());
     this.app.get("/api/connectors/dead-letters", async () => ({ deadLetters: this.database.listDeadLetters<JsonValue>().map(entry=>({...entry,canRetry:this.canRetryDeadLetter(entry)})) }));
     this.app.post<{ Params: { id: string } }>("/api/connectors/dead-letters/:id/retry", async (request, reply) => {
