@@ -329,6 +329,13 @@ both startup protections in place. If the saved configuration was updated
 at or after the notification was queued, the endpoint used for the original
 attempt cannot be established from the backup and the command stops.
 
+To record a confirmed delivery in the prepared copy, run
+`restore --reconcile --target-data-dir <prepared-directory> --linear-outbox <outbox-id> --credential-ref secret://linear/recovery --confirm`.
+The command checks Linear again and saves the receipt together with the delivered
+queue state. Run the same command again to see the saved receipt. An unconfirmed
+match leaves the notification unresolved. This command sends no comment and
+leaves the restored Controller blocked from starting.
+
 ## Inspect orphan workspaces and processes
 
 Run the read-only report against an existing data directory:

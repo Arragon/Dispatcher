@@ -1,15 +1,15 @@
 import {spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {existsSync,mkdtempSync,readFileSync,renameSync,rmSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {DatabaseSync} from "node:sqlite";
 import {fileURLToPath} from "node:url";
 import {afterEach,describe,expect,it} from "vitest";
-import {DispatcherDatabase,migrations,inspectDispatcherDatabase,acquireInstanceLock} from "@dispatcher/persistence";
+import {DispatcherDatabase,migrations,inspectDispatcherDatabase,acquireInstanceLock,databaseWriterProtocol} from "@dispatcher/persistence";
 import {createLocalDatabaseBackup,restoreLocalDatabase} from "../src/local-backups.js";
 import {observeRestoredGitHubPullRequest} from "../src/restore-github.js";
-import {observeRestoredLinearComment} from "../src/restore-linear.js";
+import {observeRestoredLinearComment,reconcileRestoredLinearComment} from "../src/restore-linear.js";
 
 const roots:string[]=[];function root(){const value=mkdtempSync(join(tmpdir(),"dispatcher-local-backup-"));roots.push(value);return value;}
 afterEach(()=>{for(const path of roots.splice(0))rmSync(path,{recursive:true,force:true});});
@@ -138,6 +138,92 @@ describe("restore review", () => {
     })).rejects.toThrow(/^Linear recovery returned invalid JSON$/);
     expect(hash(database)).toBe(before);
     expect(existsSync(database + ".restore-pending")).toBe(true);
+
+    await expect(reconcileRestoredLinearComment({ ...input, confirmed: false }))
+      .rejects.toThrow("RESTORE_CONFIRMATION_REQUIRED");
+    await expect(reconcileRestoredLinearComment({ ...input, confirmed: true, targetDirectory: bundle }))
+      .rejects.toThrow("RESTORE_REVIEW_NOT_PREPARED");
+    expect(existsSync(join(bundle, ".controller-instance.sqlite"))).toBe(false);
+    const lock = acquireInstanceLock(restored);
+    try {
+      await expect(reconcileRestoredLinearComment({ ...input, confirmed: true }))
+        .rejects.toThrow("DATA_DIRECTORY_IN_USE");
+    } finally {
+      lock.release();
+    }
+    expect(await reconcileRestoredLinearComment({ ...input, confirmed: true })).toMatchObject({
+      state: "unconfirmed", activation: "blocked",
+    });
+    expect(hash(database)).toBe(before);
+
+    ambiguous = false;
+    const setAttempt = (attempt: number) => {
+      const writer = new DatabaseSync(database);
+      try {
+        writer.function("dispatcher_writer_protocol", { deterministic: true }, () => databaseWriterProtocol(writer));
+        writer.prepare("UPDATE outbox_events SET attempt=? WHERE id='comment1'").run(attempt);
+      } finally {
+        writer.close();
+      }
+    };
+    await expect(reconcileRestoredLinearComment({
+      ...input, confirmed: true,
+      fetch: async (url, request) => {
+        setAttempt(2);
+        return input.fetch(url, request);
+      },
+    })).rejects.toThrow("RESTORE_REVIEW_SOURCE_CHANGED");
+    setAttempt(1);
+
+    const replacement = join(root(), "replacement"), moved = join(root(), "moved");
+    restoreLocalDatabase(bundle, replacement, { execute: true, confirmed: true });
+    const replacementHash = hash(join(replacement, "dispatcher.sqlite"));
+    let swapped = false;
+    try {
+      await expect(reconcileRestoredLinearComment({
+        ...input, confirmed: true,
+        fetch: async (url, request) => {
+          if (!swapped) {
+            renameSync(restored, moved);
+            renameSync(replacement, restored);
+            swapped = true;
+          }
+          return input.fetch(url, request);
+        },
+      })).rejects.toThrow("RESTORE_REVIEW_SOURCE_CHANGED");
+      expect(hash(database)).toBe(replacementHash);
+    } finally {
+      if (swapped) {
+        renameSync(restored, replacement);
+        renameSync(moved, restored);
+      }
+    }
+    const reconciled = await reconcileRestoredLinearComment({ ...input, confirmed: true });
+    expect(reconciled).toMatchObject({
+      state: "recorded", activation: "blocked",
+      receipt: { outboxId: "comment1", issueId, commentId: matching.id },
+    });
+    expect(JSON.stringify(reconciled)).not.toContain(text);
+    const check = new DatabaseSync(database, { readOnly: true });
+    try {
+      expect(check.prepare("SELECT status, attempt FROM outbox_events WHERE id='comment1'").get())
+        .toEqual({ status: "DELIVERED", attempt: 1 });
+      expect(check.prepare("SELECT COUNT(*) AS count FROM outbox_events WHERE status='PENDING'").get())
+        .toEqual({ count: 3 });
+    } finally {
+      check.close();
+    }
+    expect(inspectDispatcherDatabase(database).reconciliationRequired).toBe(true);
+    expect(existsSync(database + ".restore-pending")).toBe(true);
+    expect(await reconcileRestoredLinearComment({
+      ...input, confirmed: true, resolveSecret: async () => { throw Error("unexpected credential access"); },
+    })).toMatchObject({ state: "already-recorded", receipt: reconciled.receipt });
+    const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const retry = spawnSync(process.execPath, ["--import", "tsx", cli, "restore", "--reconcile",
+      "--target-data-dir", restored, "--linear-outbox", "comment1",
+      "--credential-ref", "secret://linear/recovery", "--confirm"], { timeout: 5000 });
+    expect(retry.status, retry.stderr.toString()).toBe(0);
+    expect(JSON.parse(retry.stdout.toString())).toMatchObject({ state: "already-recorded", receipt: reconciled.receipt });
   });
 
   it("checks the frozen pushed identity on GitHub without starting a restored Controller", async () => {

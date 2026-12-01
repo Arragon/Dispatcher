@@ -24,7 +24,7 @@ import {inspectLocalController} from "./doctor.js";
 import {createControllerLogDestination} from "./controller-logs.js";
 import {createLocalDatabaseBackup,restoreLocalDatabase,reviewLocalRestore} from "./local-backups.js";
 import {observeRestoredGitHubPullRequest} from "./restore-github.js";
-import {observeRestoredLinearComment} from "./restore-linear.js";
+import {observeRestoredLinearComment,reconcileRestoredLinearComment} from "./restore-linear.js";
 import {assertControllerReleaseBinding,bindControllerRelease,SERVICE_RELEASE_ADMISSION_VERSION} from "./release-manifest.js";
 import {prepareServiceUpgrade} from "./service-upgrade.js";
 import {switchServiceUpgrade,rollbackServiceUpgrade,reconcileServiceUpgrade} from "./service-switch.js";
@@ -206,25 +206,36 @@ async function main(): Promise<void> {
     }
   }
   else if(command==="restore"){
+    const target = flag(args, "--target-data-dir");
+    const credentialRef = flag(args, "--credential-ref");
+    const resolveSecret = (reference: string) => createDefaultSecretStore({ dataDirectory: dataDirectory(args) })
+      .resolve(reference, { principal: "controller", purpose: "integration" });
+    if (args.includes("--reconcile")) {
+      const outboxId = flag(args, "--linear-outbox");
+      if (!target || target.startsWith("--") || !outboxId || outboxId.startsWith("--") ||
+          !credentialRef || credentialRef.startsWith("--") ||
+          ["--review", "--github-run", "--bundle", "--execute"].some(incompatible => args.includes(incompatible))) {
+        throw Error("Use restore --reconcile --target-data-dir <prepared-directory> --linear-outbox <outbox-id> --credential-ref <secret-reference> --confirm");
+      }
+      const result = await reconcileRestoredLinearComment({
+        targetDirectory: target, outboxId, credentialRef, resolveSecret, confirmed: args.includes("--confirm"),
+      });
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
     const githubReview = args.includes("--github-run"), linearReview = args.includes("--linear-outbox");
     const remote = githubReview || linearReview || args.includes("--credential-ref");
     if (remote && !args.includes("--review")) throw Error("External lookup requires restore --review");
     if (args.includes("--review")) {
-      const target = flag(args, "--target-data-dir");
       if (!target || target.startsWith("--") || ["--bundle", "--execute", "--confirm"].some(flag => args.includes(flag))) {
         throw Error("Use restore --review --target-data-dir <prepared-directory>");
       }
       if (remote) {
         const id = flag(args, githubReview ? "--github-run" : "--linear-outbox");
-        const credentialRef = flag(args, "--credential-ref");
         if (githubReview === linearReview || !id || id.startsWith("--") || !credentialRef || credentialRef.startsWith("--")) {
           throw Error("Use restore --review --target-data-dir <directory> with one of --github-run <run-id> or --linear-outbox <outbox-id>, and --credential-ref <secret-reference>");
         }
-        const options = {
-          targetDirectory: target, credentialRef,
-          resolveSecret: (reference: string) => createDefaultSecretStore({ dataDirectory: dataDirectory(args) })
-            .resolve(reference, { principal: "controller", purpose: "integration" }),
-        };
+        const options = { targetDirectory: target, credentialRef, resolveSecret };
         const result = githubReview
           ? await observeRestoredGitHubPullRequest({ ...options, runId: id })
           : await observeRestoredLinearComment({ ...options, outboxId: id });
@@ -234,7 +245,7 @@ async function main(): Promise<void> {
       }
       return;
     }
-    const bundle=flag(args,"--bundle"),target=flag(args,"--target-data-dir");if(!bundle||!target)throw Error("Use restore --bundle <directory> --target-data-dir <new-directory> [--execute --confirm]");
+    const bundle=flag(args,"--bundle");if(!bundle||!target)throw Error("Use restore --bundle <directory> --target-data-dir <new-directory> [--execute --confirm]");
     console.log(JSON.stringify(restoreLocalDatabase(bundle,target,{execute:args.includes("--execute"),confirmed:args.includes("--confirm")}),null,2));
   }
   else if(command==="orphans"){

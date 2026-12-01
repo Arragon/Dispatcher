@@ -4,7 +4,7 @@ import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirS
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import {acquireInstanceLock} from "./instance-lock.js";
+import {acquireInstanceLock, INSTANCE_LOCK_FILE} from "./instance-lock.js";
 import { DispatcherDatabase, migrations } from "./index.js";
 import { assertDatabaseLocationOperational, assertDatabaseOperational, assertDatabaseSchema, databaseWriterProtocol, DATABASE_ARCHIVE_KIND, DATABASE_ARCHIVE_MARKER, DatabaseCompatibilityError, hasTable, RESTORE_BARRIER_KIND, restoreReconciliationRequired } from "./database-compatibility.js";
 
@@ -35,30 +35,34 @@ export function inspectDispatcherDatabase(path:string):DatabaseInspection {
   try{db=new DatabaseSync(path,{readOnly:true,timeout:5000});const opened=fstatSync(fd),current=lstatSync(path);if(current.isSymbolicLink()||opened.dev!==current.dev||opened.ino!==current.ino)fail("BACKUP_FILE_CHANGED");return inspect(db);}finally{db?.close();closeSync(fd);}
 }
 
-/** Reads a private copy of a prepared restore. Its receipts describe the backup,
- * and cannot prove what happened on the original deployment after capture. */
+function preparedRestoreProvenance(db: DatabaseSync) {
+  const { integrity, schemaVersion, reconciliationRequired } = inspect(db);
+  if (!integrity) fail("RESTORE_REVIEW_INTEGRITY_FAILED");
+  if (!reconciliationRequired || db.prepare("SELECT 1 FROM entities WHERE kind=? LIMIT 1").get(DATABASE_ARCHIVE_KIND)) {
+    fail("RESTORE_REVIEW_NOT_PREPARED");
+  }
+  const barrier = db.prepare(`
+    SELECT id, json_extract(document_json, '$.version') AS version,
+      json_extract(document_json, '$.state') AS state,
+      substr(json_extract(document_json, '$.snapshotSha256'), 1, 65) AS snapshotSha256
+    FROM entities WHERE kind=? LIMIT 2
+  `).all(RESTORE_BARRIER_KIND);
+  const provenance = barrier[0];
+  if (barrier.length !== 1 || provenance?.id !== "active" || provenance.version !== 1 ||
+      provenance.state !== "RECONCILIATION_REQUIRED" || typeof provenance.snapshotSha256 !== "string" ||
+      !/^[a-f0-9]{64}$/.test(provenance.snapshotSha256)) {
+    fail("RESTORE_REVIEW_BARRIER_INVALID");
+  }
+  return { schemaVersion, snapshotSha256: provenance.snapshotSha256 };
+}
+
+/** Reads a private copy of a prepared restore. Saved records describe the backup. */
 function withPreparedRestore<T>(path: string, read: (db: DatabaseSync, schemaVersion: number, snapshotSha256: string) => T): T {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     db.exec("BEGIN");
-    const { integrity, schemaVersion, reconciliationRequired } = inspect(db);
-    if (!integrity) fail("RESTORE_REVIEW_INTEGRITY_FAILED");
-    if (!reconciliationRequired || db.prepare("SELECT 1 FROM entities WHERE kind=? LIMIT 1").get(DATABASE_ARCHIVE_KIND)) {
-      fail("RESTORE_REVIEW_NOT_PREPARED");
-    }
-    const barrier = db.prepare(`
-      SELECT id, json_extract(document_json, '$.version') AS version,
-        json_extract(document_json, '$.state') AS state,
-        substr(json_extract(document_json, '$.snapshotSha256'), 1, 65) AS snapshotSha256
-      FROM entities WHERE kind=? LIMIT 2
-    `).all(RESTORE_BARRIER_KIND);
-    const provenance = barrier[0];
-    if (barrier.length !== 1 || provenance?.id !== "active" || provenance.version !== 1 ||
-        provenance.state !== "RECONCILIATION_REQUIRED" || typeof provenance.snapshotSha256 !== "string" ||
-        !/^[a-f0-9]{64}$/.test(provenance.snapshotSha256)) {
-      fail("RESTORE_REVIEW_BARRIER_INVALID");
-    }
-    return read(db, schemaVersion, provenance.snapshotSha256);
+    const { schemaVersion, snapshotSha256 } = preparedRestoreProvenance(db);
+    return read(db, schemaVersion, snapshotSha256);
   } finally {
     db.close();
   }
@@ -165,63 +169,146 @@ export function readRestoreGitHubIdentity(path: string, runId: string) {
   });
 }
 export function readRestoreLinearComment(path: string, outboxId: string) {
+  return withPreparedRestore(path, (db, _schemaVersion, snapshotSha256) =>
+    linearCommentIdentity(db, snapshotSha256, outboxId));
+}
+
+function linearCommentIdentity(db: DatabaseSync, snapshotSha256: string, outboxId: string) {
+  const object = (value: unknown): Record<string, unknown> =>
+    value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const parse = (raw: string, code: string): Record<string, unknown> => {
+    try { return object(JSON.parse(raw)); }
+    catch (error) { throw Error(code, { cause: error }); }
+  };
+  const row = db.prepare(`
+    SELECT o.connector_instance_id AS connectorId, o.idempotency_key AS key, o.created_at AS createdAt,
+      o.status, o.attempt,
+      CASE WHEN length(CAST(o.payload_json AS BLOB))<=1048576 THEN o.payload_json END AS payload
+    FROM outbox_events o JOIN connector_instances c ON c.id=o.connector_instance_id
+    WHERE o.id=? AND o.event_type='task.comment' AND o.status IN ('PENDING','DEAD')
+      AND c.definition_id='task.linear' AND c.kind='task'
+  `).get(outboxId);
+  if (!row || typeof row.connectorId !== "string" || typeof row.key !== "string" ||
+      !row.key.endsWith(":" + row.connectorId) || typeof row.payload !== "string") {
+    fail("RESTORE_LINEAR_IDENTITY_UNCONFIRMED");
+  }
+  const { operation, canonicalTaskId, canonicalRevision, externalId, body } =
+    parse(row.payload, "RESTORE_LINEAR_IDENTITY_UNCONFIRMED");
+  if (operation !== "comment" || typeof canonicalTaskId !== "string" || typeof externalId !== "string" ||
+      typeof body !== "string" || typeof canonicalRevision !== "number" ||
+      !Number.isSafeInteger(canonicalRevision) || canonicalRevision < 1 ||
+      !db.prepare(`
+        SELECT 1 FROM external_bindings b JOIN canonical_tasks t ON t.id=b.canonical_entity_id
+        WHERE b.connector_instance_id=? AND b.entity_type='task' AND b.external_id=?
+          AND b.canonical_entity_id=? AND t.revision>=?
+      `).get(row.connectorId, externalId, canonicalTaskId, canonicalRevision)) {
+    fail("RESTORE_LINEAR_IDENTITY_UNCONFIRMED");
+  }
+  const configRow = db.prepare(`
+    SELECT updated_at AS updatedAt,
+      CASE WHEN length(CAST(document_json AS BLOB))<=1048576 THEN document_json END AS document
+    FROM config_state WHERE singleton=1
+  `).get();
+  const endpointError = "RESTORE_LINEAR_ENDPOINT_UNCONFIRMED";
+  // Without a per-attempt endpoint receipt, a later config can describe a
+  // different destination from the one that accepted the original request.
+  if (typeof configRow?.document !== "string" || typeof configRow.updatedAt !== "string" ||
+      typeof row.createdAt !== "string" || !(Date.parse(configRow.updatedAt) < Date.parse(row.createdAt))) {
+    fail(endpointError);
+  }
+  const { connectors } = parse(configRow.document, endpointError);
+  if (!Array.isArray(connectors)) fail(endpointError);
+  const matches = connectors.map(object).filter(connector => connector.id === row.connectorId);
+  const connector = matches[0];
+  if (matches.length !== 1 || connector?.definitionId !== "task.linear" || connector.kind !== "task" ||
+      (connector.settings !== undefined && connector.settings !== object(connector.settings))) {
+    fail(endpointError);
+  }
+  const endpoint = object(connector.settings).endpoint;
+  if (endpoint !== undefined && endpoint !== "https://api.linear.app/graphql") fail(endpointError);
+  return {
+    snapshotSha256, outboxId, connectorId: row.connectorId, canonicalTaskId, canonicalRevision,
+    status: row.status, attempt: row.attempt,
+    identity: { issueId: externalId, body, idempotencyKey: row.key },
+  };
+}
+
+const RESTORED_LINEAR_RECEIPT_KIND = "restore-linear-comment-receipt";
+
+export function readRestoreLinearReconciliation(path: string, outboxId: string) {
   return withPreparedRestore(path, (db, _schemaVersion, snapshotSha256) => {
-    const object = (value: unknown): Record<string, unknown> =>
-      value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-    const parse = (raw: string, code: string): Record<string, unknown> => {
-      try { return object(JSON.parse(raw)); }
-      catch (error) { throw Error(code, { cause: error }); }
-    };
-    const row = db.prepare(`
-      SELECT o.connector_instance_id AS connectorId, o.idempotency_key AS key, o.created_at AS createdAt,
-        CASE WHEN length(CAST(o.payload_json AS BLOB))<=1048576 THEN o.payload_json END AS payload
-      FROM outbox_events o JOIN connector_instances c ON c.id=o.connector_instance_id
-      WHERE o.id=? AND o.event_type='task.comment' AND o.status IN ('PENDING','DEAD')
-        AND c.definition_id='task.linear' AND c.kind='task'
-    `).get(outboxId);
-    if (!row || typeof row.connectorId !== "string" || typeof row.key !== "string" ||
-        !row.key.endsWith(":" + row.connectorId) || typeof row.payload !== "string") {
-      fail("RESTORE_LINEAR_IDENTITY_UNCONFIRMED");
-    }
-    const { operation, canonicalTaskId, canonicalRevision, externalId, body } =
-      parse(row.payload, "RESTORE_LINEAR_IDENTITY_UNCONFIRMED");
-    if (operation !== "comment" || typeof canonicalTaskId !== "string" || typeof externalId !== "string" ||
-        typeof body !== "string" || typeof canonicalRevision !== "number" ||
-        !Number.isSafeInteger(canonicalRevision) || canonicalRevision < 1 ||
-        !db.prepare(`
-          SELECT 1 FROM external_bindings b JOIN canonical_tasks t ON t.id=b.canonical_entity_id
-          WHERE b.connector_instance_id=? AND b.entity_type='task' AND b.external_id=?
-            AND b.canonical_entity_id=? AND t.revision>=?
-        `).get(row.connectorId, externalId, canonicalTaskId, canonicalRevision)) {
-      fail("RESTORE_LINEAR_IDENTITY_UNCONFIRMED");
-    }
-    const configRow = db.prepare(`
-      SELECT updated_at AS updatedAt,
-        CASE WHEN length(CAST(document_json AS BLOB))<=1048576 THEN document_json END AS document
-      FROM config_state WHERE singleton=1
-    `).get();
-    const endpointError = "RESTORE_LINEAR_ENDPOINT_UNCONFIRMED";
-    // Without a per-attempt endpoint receipt, a later config can describe a
-    // different destination from the one that accepted the original request.
-    if (typeof configRow?.document !== "string" || typeof configRow.updatedAt !== "string" ||
-        typeof row.createdAt !== "string" || !(Date.parse(configRow.updatedAt) < Date.parse(row.createdAt))) {
-      fail(endpointError);
-    }
-    const { connectors } = parse(configRow.document, endpointError);
-    if (!Array.isArray(connectors)) fail(endpointError);
-    const matches = connectors.map(object).filter(connector => connector.id === row.connectorId);
-    const connector = matches[0];
-    if (matches.length !== 1 || connector?.definitionId !== "task.linear" || connector.kind !== "task" ||
-        (connector.settings !== undefined && connector.settings !== object(connector.settings))) {
-      fail(endpointError);
-    }
-    const endpoint = object(connector.settings).endpoint;
-    if (endpoint !== undefined && endpoint !== "https://api.linear.app/graphql") fail(endpointError);
-    return {
-      snapshotSha256, outboxId, connectorId: row.connectorId, canonicalTaskId, canonicalRevision,
-      identity: { issueId: externalId, body, idempotencyKey: row.key },
-    };
+    const receipt = db.prepare(`
+      SELECT json_extract(e.document_json, '$.issueId') AS issueId,
+        json_extract(e.document_json, '$.commentId') AS commentId,
+        json_extract(e.document_json, '$.observedAt') AS observedAt,
+        o.connector_instance_id AS connectorId
+      FROM entities e JOIN outbox_events o ON o.id=e.id
+      WHERE e.kind=? AND e.id=? AND o.status='DELIVERED' AND o.event_type='task.comment'
+        AND json_extract(e.document_json, '$.version')=1
+        AND json_extract(e.document_json, '$.snapshotSha256')=?
+        AND json_extract(e.document_json, '$.connectorId')=o.connector_instance_id
+    `).get(RESTORED_LINEAR_RECEIPT_KIND, outboxId, snapshotSha256);
+    if (!receipt) return { source: linearCommentIdentity(db, snapshotSha256, outboxId) };
+    const { issueId, commentId, observedAt, connectorId } = receipt;
+    if (typeof issueId !== "string" || typeof commentId !== "string" ||
+        typeof observedAt !== "string" || !Number.isFinite(Date.parse(observedAt)) ||
+        typeof connectorId !== "string") fail("RESTORE_LINEAR_RECEIPT_INVALID");
+    return { existing: { version: 1 as const, snapshotSha256, outboxId, connectorId, issueId, commentId, observedAt } };
   });
+}
+
+export function identifyRestoreReconciliationTarget(directory: string) {
+  const path = join(directory, "dispatcher.sqlite");
+  const root = lstatSync(directory, { bigint: true });
+  const marker = lstatSync(path + ".restore-pending", { bigint: true, throwIfNoEntry: false });
+  if (!root.isDirectory() || !marker?.isFile() || marker.nlink !== 1n || marker.size < 1n ||
+      marker.size > 4096n || lstatSync(join(directory, DATABASE_ARCHIVE_MARKER), { throwIfNoEntry: false })) {
+    throw Error("RESTORE_REVIEW_NOT_PREPARED: supply the prepared restore directory.");
+  }
+  const main = lstatSync(path, { bigint: true });
+  const lock = lstatSync(join(directory, INSTANCE_LOCK_FILE), { bigint: true });
+  for (const file of [main, lock, ...["-wal", "-shm", "-journal"].map(suffix =>
+    lstatSync(path + suffix, { bigint: true, throwIfNoEntry: false }))]) {
+    if (file && (!file.isFile() || file.nlink !== 1n)) fail("DATABASE_PATH_UNSAFE");
+  }
+  const identity = ({ dev, ino }: { dev: bigint; ino: bigint }) => ({ dev, ino });
+  return {
+    root: identity(root), main: identity(main), lock: identity(lock),
+    marker: { ...identity(marker), size: marker.size, mtime: marker.mtimeNs, ctime: marker.ctimeNs },
+  };
+}
+
+/** Records a matched remote comment while the caller holds the Controller instance lock. */
+export function recordRestoreLinearComment(
+  directory: string, target: ReturnType<typeof identifyRestoreReconciliationTarget>,
+  expected: ReturnType<typeof readRestoreLinearComment>, commentId: string, observedAt: string,
+) {
+  const assertTarget = () => {
+    if (!isDeepStrictEqual(identifyRestoreReconciliationTarget(directory), target)) fail("RESTORE_REVIEW_SOURCE_CHANGED");
+  };
+  assertTarget();
+  const path = join(directory, "dispatcher.sqlite");
+  const db = new DatabaseSync(path);
+  try {
+    assertTarget();
+    db.exec("PRAGMA synchronous=FULL; BEGIN IMMEDIATE");
+    const { snapshotSha256 } = preparedRestoreProvenance(db);
+    const actual = linearCommentIdentity(db, snapshotSha256, expected.outboxId);
+    if (!isDeepStrictEqual(actual, expected)) fail("RESTORE_REVIEW_SOURCE_CHANGED");
+    const { outboxId, connectorId, identity: { issueId } } = actual;
+    const receipt = { version: 1 as const, snapshotSha256, outboxId, connectorId, issueId, commentId, observedAt };
+    const writerProtocol = databaseWriterProtocol(db);
+    db.function("dispatcher_writer_protocol", { deterministic: true }, () => writerProtocol);
+    db.prepare("INSERT INTO entities(kind,id,document_json,updated_at) VALUES (?,?,?,?)")
+      .run(RESTORED_LINEAR_RECEIPT_KIND, outboxId, JSON.stringify(receipt), observedAt);
+    db.prepare("UPDATE outbox_events SET status='DELIVERED', delivered_at=?, error=NULL WHERE id=?")
+      .run(observedAt, outboxId);
+    assertTarget();
+    db.exec("COMMIT");
+    return receipt;
+  } finally {
+    db.close();
+  }
 }
 export interface RecoveryInventory {
  version:1;schemaVersion:number;reconciliationRequired:boolean;unresolvedWorkspaceReferences:number;runIds:string[];
