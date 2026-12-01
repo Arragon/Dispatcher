@@ -323,6 +323,10 @@
   group absence is observed. A permission-uncertain presence check is still
   potentially alive: retain the bounded deadline and fail unconfirmed unless a
   later check proves absence; never translate EPERM directly into success.
+- On Unix, interrupt the owned Codex CLI with SIGINT before stopping its process
+  group. This gives Codex a chance to stop tool commands running in separate
+  groups. Forced shutdown may leave those commands running and must retain an
+  unconfirmed stop, even if the CLI process group is empty.
 - ConfigPlan apply must preserve unchanged adapter instances for every provider: replacing
   them drops live process handles. Reject replacement/removal while startup,
   follow-up or cancellation is pending, and keep the typed runtime rejection

@@ -30,7 +30,8 @@ async function startOwned(kind: "codex" | "structured" | "qoder" | "generic", ro
 it.each(["codex","structured","qoder","generic"] as const)("awaits actual owned descendant termination when cancelling %s",async(kind)=>{
   const root=mkdtempSync(join(tmpdir(),"native-group-")),ready=join(root,"child.pid");
   const descendant=`process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(${JSON.stringify(ready)},String(process.pid));setInterval(()=>{},1000)`;
-  const body=`require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(descendant)}],{stdio:'ignore'}).unref();process.on('SIGTERM',()=>{});setInterval(()=>{},1000)`;
+  const interrupt=kind==="codex"?"console.log(JSON.stringify({type:'thread.started',thread_id:'native'}));process.on('SIGINT',()=>process.exit(1));":"";
+  const body=`${interrupt}require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(descendant)}],{stdio:'ignore'}).unref();process.on('SIGTERM',()=>{});setInterval(()=>{},1000)`;
   // Exercise Codex argv through Node and a script named exec; avoid host shebang admission latency.
   writeFileSync(join(root,"exec"),body);
   const turn=await startOwned(kind,root,body);
@@ -51,6 +52,27 @@ it.each(["codex","structured","qoder","generic"] as const)("drains background de
   let pid:number|undefined;
   try{expect(await turn.result()).toMatchObject({state:"completed"});pid=Number(readFileSync(ready,"utf8"));expect(alive(pid)).toBe(false);}
   finally{if(pid&&alive(pid))process.kill(pid,"SIGKILL");await turn.cancel();rmSync(root,{recursive:true,force:true});}
+});
+
+it.runIf(process.platform!=="win32")("interrupts Codex before the owning CLI group is terminated",async()=>{
+  const root=mkdtempSync(join(tmpdir(),"codex-int-group-")),ready=join(root,"tool.pid");
+  const tool=`require('node:fs').writeFileSync(${JSON.stringify(ready)},String(process.pid));setInterval(()=>{},1000)`;
+  const body=`const child=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(tool)}],{detached:true,stdio:'ignore'});process.on('SIGINT',()=>{child.once('exit',()=>process.exit(1));child.kill('SIGTERM');});console.log(JSON.stringify({type:'thread.started',thread_id:'native'}));`;
+  writeFileSync(join(root,"exec"),body);
+  const turn=await startOwned("codex",root,body);
+  let pid:number|undefined;
+  try{
+    await vi.waitFor(()=>expect(existsSync(ready)).toBe(true));
+    pid=Number(readFileSync(ready,"utf8"));
+    expect(alive(pid)).toBe(true);
+    await turn.cancel();
+    expect(alive(pid)).toBe(false);
+    expect(await turn.result()).toMatchObject({state:"cancelled"});
+  }finally{
+    if(pid&&alive(pid))process.kill(pid,"SIGKILL");
+    await turn.cancel().catch(()=>undefined);
+    rmSync(root,{recursive:true,force:true});
+  }
 });
 
 it("keeps checking uncertain group presence and acknowledges only an observed absence", async () => {

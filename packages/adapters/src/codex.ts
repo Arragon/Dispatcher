@@ -12,6 +12,7 @@ import type {NativeInteractionPort} from "./interaction-contracts.js";
 import type {NativeRequestEvent} from "./native-requests.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import {setTimeout as delay} from "node:timers/promises";
 import { promisify } from "node:util";
 import {
   AdapterContractError,
@@ -144,7 +145,9 @@ class SpawnedCodexTurn implements CodexTurn {
   private drainedAt?:string;
   drainProof():{producer:"owned-process-group";completedAt:string}|undefined {const status=this.ownership.treeStatus();return this.drainedAt&&status.state==="empty"&&status.scope==="owned-process-group"?{producer:"owned-process-group",completedAt:this.drainedAt}:undefined;}
   private cancelled = false;
+  private cancellation?:Promise<void>;
   private readonly outcome: Promise<CodexTurnResult>;
+  private readonly normalExit:Promise<boolean>;
   private readonly ownership:OwnedProcessGroup;
   private readonly retainedEvents:NormalizedCodexEvent[]=[];
   private readonly criticalEvents=new Map<string,NormalizedCodexEvent>();
@@ -153,6 +156,10 @@ class SpawnedCodexTurn implements CodexTurn {
 
   constructor(private readonly child: ChildProcess) {
     this.ownership=new OwnedProcessGroup(child);
+    this.normalExit=new Promise(resolve=>{
+      child.once("exit",(code,signal)=>resolve(signal===null&&(code===0||code===1)));
+      child.once("error",()=>resolve(false));
+    });
     let stdout = "";
     let stderr = "";
     let providerSessionId: string | undefined;
@@ -202,11 +209,33 @@ class SpawnedCodexTurn implements CodexTurn {
     void this.outcome.catch(()=>undefined);
   }
 
-  async cancel(): Promise<void> {
-    if (this.completed) return;
+  cancel(): Promise<void> {
+    if(this.cancellation)return this.cancellation;
+    if(this.completed)return Promise.resolve();
     this.cancelled = true;
-    await this.ownership.stop();
-    await this.outcome;
+    return this.cancellation=this.cancelOwnedTurn();
+  }
+  private async cancelOwnedTurn():Promise<void> {
+    if(process.platform==="win32"){
+      await this.ownership.stop();
+      await this.outcome;
+      return;
+    }
+    // Codex translates SIGINT into a turn interrupt and can clean up its own tool groups.
+    const unconfirmed=()=>new AdapterContractError(
+      "CANCELLATION_UNCONFIRMED","Codex did not confirm an orderly interrupt; inspect the original execution before continuing",
+    );
+    if(!this.child.kill("SIGINT")||!await this.waitForCancellation(this.normalExit,5000)){
+      await this.ownership.stop();
+      throw unconfirmed();
+    }
+    const result=await this.waitForCancellation(this.outcome,4500);
+    if(!result?.providerSessionId)throw unconfirmed();
+  }
+  private async waitForCancellation<T>(work:Promise<T>,milliseconds:number):Promise<T|undefined> {
+    const deadline=new AbortController();
+    try{return await Promise.race([work,delay(milliseconds,undefined,{signal:deadline.signal,ref:false})]);}
+    finally{deadline.abort();}
   }
   status(): "running" | "completed" { return this.completed ? "completed" : "running"; }
   async result(): Promise<CodexTurnResult> { return this.outcome; }

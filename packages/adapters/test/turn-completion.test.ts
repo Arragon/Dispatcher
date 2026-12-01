@@ -1,4 +1,4 @@
-import {mkdtempSync,writeFileSync,rmSync,existsSync} from "node:fs";
+import {mkdtempSync,writeFileSync,rmSync,existsSync,readFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {expect,it,vi} from "vitest";
@@ -25,7 +25,28 @@ it("rejects a custom backend's self-reported drain claim even for a canonical le
 });
 it("retains exact owned cancellation drain and observed native identity before acknowledging the stop",async()=>{
  const root=mkdtempSync(join(tmpdir(),"native-cancel-drain-")),script=join(root,"fixture-cli"),ready=join(root,"ready"),proofs:unknown[]=[],store=new MemorySessionStore();Object.assign(store,{recordTurnCompletion:(proof:unknown)=>proofs.push(structuredClone(proof))});
- writeFileSync(script,`#!${process.execPath}\nconsole.log(JSON.stringify({type:'thread.started',thread_id:'cancelled-owned-native'}));require('node:fs').writeFileSync(${JSON.stringify(ready)},'ready');setInterval(()=>{},1000);\n`,{mode:0o700});
+ writeFileSync(script,`#!${process.execPath}\nprocess.on('SIGINT',()=>process.exit(1));console.log(JSON.stringify({type:'thread.started',thread_id:'cancelled-owned-native'}));require('node:fs').writeFileSync(${JSON.stringify(ready)},'ready');setInterval(()=>{},1000);\n`,{mode:0o700});
  const adapter=new CodexAdapter({id:"p",alias:"P",codexHome:root,executable:script},new CodexCliBackend(),store),session=await adapter.start({runId:"r",workspacePath:root,execution:{generation:1,attempt:1,leaseId:"lease"}});
  try{await vi.waitFor(()=>expect(existsSync(ready)).toBe(true));expect(await adapter.cancel(session.id)).toMatchObject({state:"CANCELLED",providerSessionId:"cancelled-owned-native"});expect(proofs).toEqual([expect.objectContaining({invocationId:session.modelInvocationId,providerSessionId:"cancelled-owned-native",producer:"owned-process-group",outcome:"cancelled"})]);}finally{await adapter.cancel(session.id);rmSync(root,{recursive:true,force:true});}
+});
+it.runIf(process.platform!=="win32")("reports an unhandled Codex interrupt without waiting for unrelated pipe closure",async()=>{
+ const root=mkdtempSync(join(tmpdir(),"native-unconfirmed-interrupt-")),script=join(root,"fixture-cli"),ready=join(root,"ready"),proofs:unknown[]=[],store=new MemorySessionStore();
+ Object.assign(store,{recordTurnCompletion:(proof:unknown)=>proofs.push(structuredClone(proof))});
+ const tool=`require('node:fs').writeFileSync(${JSON.stringify(ready)},String(process.pid));setInterval(()=>{},1000);`;
+ writeFileSync(script,`#!${process.execPath}\nconsole.log(JSON.stringify({type:'thread.started',thread_id:'unconfirmed-native'}));require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(tool)}],{detached:true,stdio:['ignore','inherit','inherit']}).unref();setInterval(()=>{},1000);\n`,{mode:0o700});
+ const adapter=new CodexAdapter({id:"p",alias:"P",codexHome:root,executable:script},new CodexCliBackend(),store),session=await adapter.start({runId:"r",workspacePath:root,execution:{generation:1,attempt:1,leaseId:"lease"}});
+ try{
+  await vi.waitFor(()=>expect(existsSync(ready)).toBe(true));
+  let watchdog:ReturnType<typeof setTimeout>|undefined;
+  try{
+   const hanging=new Promise<never>((_,reject)=>{watchdog=setTimeout(()=>reject(Error("Cancellation waited for the tool's output pipe")),1500);});
+   await expect(Promise.race([adapter.cancel(session.id),hanging])).rejects.toMatchObject({code:"CANCELLATION_UNCONFIRMED"});
+  }finally{clearTimeout(watchdog);}
+  await expect(adapter.cancel(session.id)).rejects.toMatchObject({code:"CANCELLATION_UNCONFIRMED"});
+  expect(proofs).toEqual([]);
+  expect(store.load(session.id)?.state).toBe("RUNNING");
+ }finally{
+  if(existsSync(ready))try{process.kill(Number(readFileSync(ready,"utf8")),"SIGKILL");}catch{/* The fixture process may have already exited. */}
+  await adapter.cancel(session.id).catch(()=>undefined);rmSync(root,{recursive:true,force:true});
+ }
 });
