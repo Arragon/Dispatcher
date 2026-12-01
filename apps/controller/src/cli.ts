@@ -22,7 +22,7 @@ import { ControllerService } from "./service.js";
 import {acquireInstanceLock} from "@dispatcher/persistence";
 import {inspectLocalController} from "./doctor.js";
 import {createControllerLogDestination} from "./controller-logs.js";
-import {createLocalDatabaseBackup,restoreLocalDatabase} from "./local-backups.js";
+import {createLocalDatabaseBackup,restoreLocalDatabase,reviewLocalRestore} from "./local-backups.js";
 import {assertControllerReleaseBinding,bindControllerRelease,SERVICE_RELEASE_ADMISSION_VERSION} from "./release-manifest.js";
 import {prepareServiceUpgrade} from "./service-upgrade.js";
 import {switchServiceUpgrade,rollbackServiceUpgrade,reconcileServiceUpgrade} from "./service-switch.js";
@@ -204,6 +204,14 @@ async function main(): Promise<void> {
     }
   }
   else if(command==="restore"){
+    if (args.includes("--review")) {
+      const target = flag(args, "--target-data-dir");
+      if (!target || target.startsWith("--") || ["--bundle", "--execute", "--confirm"].some(flag => args.includes(flag))) {
+        throw Error("Use restore --review --target-data-dir <prepared-directory>");
+      }
+      console.log(JSON.stringify(reviewLocalRestore(target), null, 2));
+      return;
+    }
     const bundle=flag(args,"--bundle"),target=flag(args,"--target-data-dir");if(!bundle||!target)throw Error("Use restore --bundle <directory> --target-data-dir <new-directory> [--execute --confirm]");
     console.log(JSON.stringify(restoreLocalDatabase(bundle,target,{execute:args.includes("--execute"),confirmed:args.includes("--confirm")}),null,2));
   }

@@ -33,6 +33,84 @@ export function inspectDispatcherDatabase(path:string):DatabaseInspection {
   const fd=regular(path,MAX_DATABASE_BYTES);let db:DatabaseSync|undefined;
   try{db=new DatabaseSync(path,{readOnly:true,timeout:5000});const opened=fstatSync(fd),current=lstatSync(path);if(current.isSymbolicLink()||opened.dev!==current.dev||opened.ino!==current.ino)fail("BACKUP_FILE_CHANGED");return inspect(db);}finally{db?.close();closeSync(fd);}
 }
+
+/** Reads a private copy of a prepared restore. Its receipts describe the backup,
+ * and cannot prove what happened on the original deployment after capture. */
+export function readRestoreReview(path: string) {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    db.exec("BEGIN");
+    const { integrity, schemaVersion, reconciliationRequired } = inspect(db);
+    if (!integrity) fail("RESTORE_REVIEW_INTEGRITY_FAILED");
+    if (!reconciliationRequired || db.prepare("SELECT 1 FROM entities WHERE kind=? LIMIT 1").get(DATABASE_ARCHIVE_KIND)) {
+      fail("RESTORE_REVIEW_NOT_PREPARED");
+    }
+    const barrier = db.prepare(`
+      SELECT id, json_extract(document_json, '$.version') AS version,
+        json_extract(document_json, '$.state') AS state,
+        substr(json_extract(document_json, '$.snapshotSha256'), 1, 65) AS snapshotSha256
+      FROM entities WHERE kind=? LIMIT 2
+    `).all(RESTORE_BARRIER_KIND);
+    const provenance = barrier[0];
+    if (barrier.length !== 1 || provenance?.id !== "active" || provenance.version !== 1 ||
+        provenance.state !== "RECONCILIATION_REQUIRED" || typeof provenance.snapshotSha256 !== "string" ||
+        !/^[a-f0-9]{64}$/.test(provenance.snapshotSha256)) {
+      fail("RESTORE_REVIEW_BARRIER_INVALID");
+    }
+    const rows = (query: string) => {
+      const result = db.prepare(query + " LIMIT 1001").all();
+      if (result.length > 1000 || result.some(row =>
+        Object.values(row).some(value => typeof value === "string" && value.length > 512))) {
+        fail("RESTORE_REVIEW_LIMIT");
+      }
+      return result;
+    };
+    return {
+      version: 1 as const, schemaVersion, snapshotSha256: provenance.snapshotSha256,
+      activation: "blocked" as const, effectsAfterBackup: "unverified" as const,
+      runs: rows(`
+        SELECT substr(id, 1, 513) AS id,
+          CASE json_type(document_json, '$.taskId') WHEN 'text'
+            THEN substr(json_extract(document_json, '$.taskId'), 1, 513) END AS taskId,
+          CASE json_type(document_json, '$.generation') WHEN 'integer'
+            THEN json_extract(document_json, '$.generation') END AS generation,
+          CASE json_type(document_json, '$.state') WHEN 'text'
+            THEN substr(json_extract(document_json, '$.state'), 1, 513) END AS state
+        FROM entities WHERE kind='run' ORDER BY id
+      `),
+      outbox: rows(`
+        SELECT substr(id, 1, 513) AS id, substr(connector_instance_id, 1, 513) AS connectorInstanceId,
+          substr(status, 1, 513) AS status, attempt
+        FROM outbox_events WHERE status<>'DELIVERED' ORDER BY id
+      `),
+      nativeBindings: rows(`
+        SELECT substr(b.session_id, 1, 513) AS sessionId, substr(b.profile_id, 1, 513) AS profileId,
+          substr(c.active_run_id, 1, 513) AS runId, c.epoch, c.state
+        FROM native_bindings b LEFT JOIN session_controls c USING(session_id) ORDER BY b.session_id
+      `),
+      nativeCommands: rows(`
+        SELECT substr(id, 1, 513) AS id, substr(session_id, 1, 513) AS sessionId, state, revision
+        FROM interaction_commands
+        WHERE state IN ('RESERVED','SENDING','UNKNOWN') OR json_extract(document_json, '$.nativeReceipt.state')='queued'
+        ORDER BY id
+      `),
+      delivery: rows(`
+        SELECT kind, substr(id, 1, 513) AS id, CASE json_type(document_json, '$.state') WHEN 'text'
+            THEN substr(json_extract(document_json, '$.state'), 1, 513) END AS state
+        FROM entities WHERE kind IN ('scm-pr-intent','local-git-delivery','git-push-delivery','native-snapshot-commit','local-git-command')
+        ORDER BY kind,id
+      `),
+      deliveryEvidence: rows(`
+        SELECT substr(id, 1, 513) AS id, substr(run_id, 1, 513) AS runId,
+          substr(connector_instance_id, 1, 513) AS connectorInstanceId,
+          substr(kind, 1, 513) AS kind, substr(external_id, 1, 513) AS externalId
+        FROM delivery_evidence ORDER BY id
+      `),
+    };
+  } finally {
+    db.close();
+  }
+}
 export interface RecoveryInventory {
  version:1;schemaVersion:number;reconciliationRequired:boolean;unresolvedWorkspaceReferences:number;runIds:string[];
  references:Array<{kind:"run"|"session"|"adapter-session";id:string;path:string}>;

@@ -46,6 +46,55 @@ describe("offline database backup and restore preparation",()=>{
  });
 });
 
+describe("restore review", () => {
+  it("lists records to reconcile from the prepared copy without exposing notification text", async () => {
+    const directory = root();
+    const db = new DispatcherDatabase(join(directory, "dispatcher.sqlite"));
+    const now = new Date().toISOString();
+    try {
+      db.saveEntity("run", "run-1", { taskId: "task-1", generation: 2, state: "ACTIVE" });
+      db.saveEntity("scm-pr-intent", "pr-intent-1", { state: "PENDING" });
+      db.enqueueOutboxEvent({
+        id: "notice-1", connectorInstanceId: "slack-local", idempotencyKey: "notice-key",
+        eventType: "notice", payload: { text: "private-notification-text" },
+        status: "PENDING", attempt: 1, availableAt: now, createdAt: now,
+      });
+    } finally {
+      db.close();
+    }
+    const bundle = join(root(), "bundle"), target = join(root(), "restored");
+    const archive = await createLocalDatabaseBackup(directory, bundle);
+    restoreLocalDatabase(bundle, target, { execute: true, confirmed: true });
+    const source = join(target, "dispatcher.sqlite"), before = hash(source);
+    const marker = source + ".restore-pending", beforeMarker = hash(marker);
+    const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const inspect = () => spawnSync(
+      process.execPath, ["--import", "tsx", cli, "restore", "--review", "--target-data-dir", target],
+      { encoding: "utf8", timeout: 5000 },
+    );
+    const result = inspect();
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain("private-notification-text");
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      snapshotSha256: archive.manifest.sha256, activation: "blocked", effectsAfterBackup: "unverified",
+      runs: [{ id: "run-1", taskId: "task-1", generation: 2, state: "ACTIVE" }],
+      outbox: [{ id: "notice-1", connectorInstanceId: "slack-local", status: "PENDING" }],
+      delivery: [{ kind: "scm-pr-intent", id: "pr-intent-1", state: "PENDING" }],
+    });
+    expect(hash(source)).toBe(before);
+    expect(hash(marker)).toBe(beforeMarker);
+    expect(existsSync(source + "-shm")).toBe(false);
+    expect(() => new DispatcherDatabase(source))
+      .toThrowError(expect.objectContaining({ code: "RESTORE_RECONCILIATION_REQUIRED" }));
+    const ordinary = spawnSync(
+      process.execPath, ["--import", "tsx", cli, "restore", "--review", "--target-data-dir", directory],
+      { encoding: "utf8", timeout: 5000 },
+    );
+    expect(ordinary.status).toBe(1);
+    expect(ordinary.stderr).toContain("RESTORE_REVIEW_NOT_PREPARED");
+  });
+});
+
 describe("online database backup", () => {
   it("backs up committed WAL records through the CLI while a local writer owns the database", () => {
     const directory = root();

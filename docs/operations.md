@@ -282,6 +282,7 @@ pnpm dispatcher -- backup --online --data-dir /absolute/data --out /absolute/new
 pnpm dispatcher -- backup --data-dir /absolute/data --out /absolute/new-backup-bundle
 pnpm dispatcher -- restore --bundle /absolute/new-backup-bundle --target-data-dir /absolute/new-restored-data
 pnpm dispatcher -- restore --bundle /absolute/new-backup-bundle --target-data-dir /absolute/new-restored-data --execute --confirm
+pnpm dispatcher -- restore --review --target-data-dir /absolute/new-restored-data
 ```
 
 Online backup captures one consistent view of committed changes. If the
@@ -296,6 +297,15 @@ It never downgrades or removes source triggers. A target won by another owner is
 left intact. `applied: true` means a blocked copy was prepared; it cannot start
 Controller yet. Qualified reconciliation/activation, native/credential recovery
 and the real macOS recovery drill remain pending. Do not remove barriers manually.
+
+Use `restore --review` after preparing the copy. It lists saved runs, pending
+and failed notifications, native bindings and unresolved commands, and
+delivery records by ID. Use those IDs to check their outcomes against the
+original Runner, provider, and connector. The review reads a private copy,
+keeps startup blocked and reports effects after the backup as unverified.
+It prints no notification bodies or configuration. The command stops with
+`RESTORE_REVIEW_LIMIT` if a category exceeds 1,000 records or a projected
+field exceeds the review limit. Use the archived data for further analysis.
 
 ## Inspect orphan workspaces and processes
 
