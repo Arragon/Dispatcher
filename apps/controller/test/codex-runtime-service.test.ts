@@ -20,14 +20,14 @@ const codexNativeReader=async(input:CodexReadRequest)=>{
 afterEach(async()=>{for(const f of fixtures.splice(0)){if(!f.manualClose)await f.service.stop();rmSync(f.root,{recursive:true,force:true});}vi.useRealTimers();});
 const json=(value:unknown):JsonValue=>JSON.parse(JSON.stringify(value)) as JsonValue;
 function registry(service:ControllerService){return (service as unknown as {agentAdapters:Map<string,AgentAdapter>}).agentAdapters;}
-async function fixture(options:{nativeReader?:(input:CodexReadRequest)=>Promise<unknown>;bindingGate?:()=>Promise<void>;initializeGate?:()=>Promise<void>;onPrompt?:(scope:CodexAppServerScope)=>void;onTurnStart?:(scope:CodexAppServerScope,incoming:(request:CodexRpcRequest)=>void,turnId:string)=>void;nativeRequests?:boolean;nativeReads?:boolean}={}){
+async function fixture(options:{nativeReader?:(input:CodexReadRequest)=>Promise<unknown>;bindingGate?:()=>Promise<void>;initializeGate?:()=>Promise<void>;onThreadStart?:(params:Record<string,unknown>)=>void;onPrompt?:(scope:CodexAppServerScope)=>void;onTurnStart?:(scope:CodexAppServerScope,incoming:(request:CodexRpcRequest)=>void,turnId:string)=>void;nativeRequests?:boolean;nativeReads?:boolean}={}){
  const root=realpathSync(mkdtempSync(join(tmpdir(),"dispatcher-native-compose-"))),home=join(root,"home"),repo=join(root,"repo");mkdirSync(home);mkdirSync(repo);
  execFileSync("git",["init","--initial-branch=main",repo]);execFileSync("git",["-C",repo,"config","user.email","fixture@example.invalid"]);execFileSync("git",["-C",repo,"config","user.name","Fixture"]);writeFileSync(join(repo,"README.md"),"fixture\n");execFileSync("git",["-C",repo,"add","README.md"]);execFileSync("git",["-C",repo,"commit","-m","fixture"]);
  const ports:Array<{scope:CodexAppServerScope;port:CodexAppServerBackend;calls:string[];disconnect:ReturnType<typeof vi.fn>;incoming:(request:CodexRpcRequest)=>void}>=[];
  const factory=vi.fn((scope:CodexAppServerScope,authority?:CodexNativeAuthority)=>{
   const calls:string[]=[],disconnect=vi.fn(async()=>({version:1 as const,connection:"closed" as const,ownedRoot:"exited" as const,callbacks:"drained" as const,backgroundTools:"unknown" as const,nativeSessionDeleted:false as const}));let turn=0,requestListener:((request:CodexRpcRequest)=>void)|undefined;
   const thread=()=>({id:`native:${scope.executionRefId}`,sessionId:`native:${scope.executionRefId}`,cwd:scope.workspacePath,ephemeral:false,cliVersion:codexAppServerProtocolVersion,model:"test-model",modelProvider:"openai",reasoningEffort:null,source:"appServer",status:{type:options.nativeReads&&options.nativeRequests&&turn>0?"active":"idle"},turns:[]});
-  const rpc:CodexRpcTransport={request:async method=>{calls.push(method);if(method==="initialize"){await options.initializeGate?.();return {codexHome:home};}if(method==="thread/start"||method==="thread/resume")return {thread:thread(),cwd:scope.workspacePath,model:"test-model",modelProvider:"openai",reasoningEffort:null,approvalPolicy:"on-request",approvalsReviewer:"user",sandbox:{type:"workspaceWrite",writableRoots:[],networkAccess:false}};if(method==="turn/start"){options.onPrompt?.(scope);const id=`turn:${++turn}`;options.onTurnStart?.(scope,request=>requestListener?.(request),id);return {turn:{id,status:options.nativeRequests?"inProgress":"completed",items:[]}};}if(method==="thread/read")return {thread:thread()};if(method==="thread/turns/list")return {data:[],nextCursor:null};throw Error(method);},notify:()=>{},onNotification:()=>()=>{},onDisconnect:()=>()=>{},onRequest:listener=>{requestListener=listener;return()=>{requestListener=undefined;};},close:async()=>{},disconnectLocal:disconnect};
+  const rpc:CodexRpcTransport={request:async(method,params)=>{calls.push(method);if(method==="initialize"){await options.initializeGate?.();return {codexHome:home};}if(method==="thread/start")options.onThreadStart?.(params);if(method==="thread/start"||method==="thread/resume")return {thread:thread(),cwd:scope.workspacePath,model:"test-model",modelProvider:"openai",reasoningEffort:null,approvalPolicy:"on-request",approvalsReviewer:"user",sandbox:{type:"workspaceWrite",writableRoots:[],networkAccess:false}};if(method==="turn/start"){options.onPrompt?.(scope);const id=`turn:${++turn}`;options.onTurnStart?.(scope,request=>requestListener?.(request),id);return {turn:{id,status:options.nativeRequests?"inProgress":"completed",items:[]}};}if(method==="thread/read")return {thread:thread()};if(method==="thread/turns/list")return {data:[],nextCursor:null};throw Error(method);},notify:()=>{},onNotification:()=>()=>{},onDisconnect:()=>()=>{},onRequest:listener=>{requestListener=listener;return()=>{requestListener=undefined;};},close:async()=>{},disconnectLocal:disconnect};
   const readEvidence={version:1 as const,support:"supported" as const,level:"runtime-verified" as const,scopeFingerprint:scope.scopeFingerprint,evidenceRef:"fixture-only",verifiedAt:new Date().toISOString()};
   const qualifiedScope:CodexAppServerScope=options.nativeRequests||options.nativeReads?{...scope,evidence:{...(options.nativeRequests?{nativeApproval:readEvidence}:{}),...(options.nativeReads?{durableIdentity:readEvidence,historyRead:readEvidence}: {})}}:scope;
   const port=new CodexAppServerBackend(qualifiedScope,async()=>rpc,authority);
@@ -163,6 +163,21 @@ it("dispatches canonical local publication once while refusing progression on mi
  await f.service.stop();const restored=new ControllerService({dataDirectory:join(f.root,"data"),ownerToken:"fixture-owner",withRunner:true,codexNativeReader:f.nativeReader,codexAppServerFactory:f.factory,directoryPicker:async()=>f.repo});
  try{await restored.start({listen:false});const retry=await restored.app.inject(request);expect(retry.statusCode).toBe(200);expect(retry.json().runId).toBe(run.id);expect(restored.database.getEntity("run",run.id)).toMatchObject({id:run.id,providerSessionId:run.providerSessionId});expect(f.factory).toHaveBeenCalledTimes(1);expect(new InteractionStore(restored.database).binding(run.sessionId)?.nativeSessionId).toBe(run.providerSessionId);}finally{await restored.stop();}
 });
+it("binds a new native thread without implicitly persisting Codex project trust",async()=>{
+ const onThreadStart=vi.fn((params:Record<string,unknown>)=>{
+  if(Object.hasOwn(params,"cwd"))writeFileSync(settings,"[projects.fixture]\ntrust_level = 'trusted'\n");
+ });
+ const onPrompt=vi.fn(),f=await fixture({onThreadStart,onPrompt});
+ const settings=join(f.home,"config.toml"),p=await publication(f);
+ const response=await f.service.app.inject(p.request);
+ expect(response.statusCode,response.body).toBe(200);
+ const run=publishedRun(f,response.json());
+ expect(run.state).toBe("ACTIVE");
+ expect(new InteractionStore(f.service.database).binding(run.sessionId)?.nativeThreadId).toBe(run.providerSessionId);
+ expect(onThreadStart).toHaveBeenCalledOnce();
+ expect(onPrompt).toHaveBeenCalledOnce();
+ expect(existsSync(settings)).toBe(false);
+});
 it("instantiates configured App Server lazily per canonical managed execution and binds exact threads",async()=>{
  const f=await fixture();expect(registry(f.service).get("p")).toBeInstanceOf(CodexAdapter);expect(f.factory).not.toHaveBeenCalled();const a=await f.create("a"),b=await f.create("b");const [sa,sb]=await Promise.all([f.start(a),f.start(b)]);
  expect(f.ports).toHaveLength(2);expect(sa.nativeBinding).toMatchObject({backendId:"codex-app-server",executionRefId:a.executionRef!.id});expect(sb.nativeBinding?.nativeSessionId).not.toBe(sa.nativeBinding?.nativeSessionId);expect(new InteractionStore(f.service.database).binding(sa.id)).toEqual(sa.nativeBinding);expect(registry(f.service).get("p")!.interaction).toBeUndefined();
@@ -189,6 +204,18 @@ it.each(["current","conflict"] as const)("routes an original backend approval ev
  await expect(leaf.port.requestHandle(session.nativeBinding!).respond(session.nativeBinding!,{commandId:unreserved.commandId,fence:unreserved,requestId:metadata.requestId,type:metadata.type,expectedRevision:metadata.revision,response:{kind:"allow",optionId:"accept-once"},connectionId:metadata.connectionId,connectionEpoch:metadata.connectionEpoch},()=>{})).rejects.toMatchObject({code:"CODEX_AUTHORITY_CHANGED"});expect(reply).not.toHaveBeenCalled();expect(incoming.isPending()).toBe(true);
  const list=await f.service.app.inject({url,headers});expect(list.json()).toMatchObject({supported:true,requests:[{id:records[0]!.id,state:"pending"}]});
  const fence=f.service["nativeInteractions"].fenceFor(run,"fixture-response"),response=await f.service.app.inject({method:"POST",url:`${url}/${records[0]!.id}/respond`,headers,payload:{fence,choice:{kind:"allow",optionId:"accept-once"}}});expect(response.statusCode,response.body).toBe(200);expect(response.json()).toMatchObject({receipt:{state:"unknown"}});expect(reply).toHaveBeenCalledExactlyOnceWith({decision:"accept"});expect(leaf.calls.filter(m=>m==="turn/start")).toHaveLength(1);
+});
+it("rejects an unadvertised human command checkpoint before creating an approval",async()=>{
+  const f=await fixture({nativeRequests:true}),run=await f.create("human-command"),session=await f.start(run);
+  const respond=vi.fn(),reject=vi.fn();
+  f.ports[0]!.incoming({
+    id:"unadvertised-checkpoint",method:"item/commandExecution/requestApproval",
+    params:{threadId:session.nativeBinding!.nativeThreadId,turnId:"turn:1",itemId:"checkpoint",startedAtMs:Date.now(),kind:"humanCommand"},
+    isPending:()=>true,respond,reject,cancel:()=>undefined,
+  });
+  expect(reject).toHaveBeenCalledOnce();
+  expect(respond).not.toHaveBeenCalled();
+  expect(f.service.database.listEntities("native-request")).toEqual([]);
 });
 async function pendingRequestFixture(){
  const f=await fixture(),a=await f.create("approval-a"),b=await f.create("approval-b");const sa=await f.start(a),sb=await f.start(b),port=f.ports[0]!.port,binding=sa.nativeBinding!,scope=f.ports[0]!.scope.scopeFingerprint,store=new InteractionStore(f.service.database),control=store.control(sa.id)!;

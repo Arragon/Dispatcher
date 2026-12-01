@@ -523,6 +523,10 @@
   Compare the installed CLI's stable and experimental generated schemas before
   updating its exact app-server pin. Stored threads retain their original
   `cliVersion`; a new CLI or cached directory cannot adopt an older binding.
+- For a new managed Codex thread, use the owned server's spawn directory and
+  validate the returned workspace. Sending an explicit `thread/start` directory
+  with a writable sandbox can save project trust in `config.toml`, invalidating
+  the invocation's captured account configuration.
 
 - Delivery evidence insertion is intentionally idempotent (`INSERT OR IGNORE`).
   Use `updateDeliveryEvidence` with its current revision for CI/PR changes;

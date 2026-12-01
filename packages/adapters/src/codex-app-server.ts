@@ -13,7 +13,8 @@ import {freezeExecutionSelection} from "./execution-selection.js";
 import {NativeRequestError,assertNativeRequestChoice,normalizeNativeRequest,type NativePendingRequest,type NativeRequestEvent,type NativeRequestHandle} from "./native-requests.js";
 import {readOwnedNativeVersion} from "./native-version-probe.js";
 
-export const codexAppServerProtocolVersion="0.166.0-alpha.6";
+export const codexAppServerProtocolVersion="0.171.0-alpha.13.2";
+const qualifiedProtocolVersions=new Set(["0.166.0-alpha.6",codexAppServerProtocolVersion]);
 export interface CodexAppServerScope {
   profileId:string;runnerId:string;nativeStoreRef:string;scopeFingerprint:string;executionRefId:string;
   executable:string;codexHome:string;workspacePath:string;
@@ -21,6 +22,7 @@ export interface CodexAppServerScope {
   evidence?:Partial<InteractionCapabilities>;
 }
 export interface CodexRpcTransport {
+  readonly protocolVersion?:string;
   request(method:string,params:Record<string,unknown>,signal?:AbortSignal):Promise<unknown>;
   notify(method:string,params:Record<string,unknown>):void;
   onNotification(listener:(method:string,params:unknown)=>void):()=>void;
@@ -38,6 +40,15 @@ const validText=(value:unknown,max=512):value is string=>typeof value==="string"
 const object=(value:unknown):Record<string,unknown>=>{
   if(!value||typeof value!=="object"||Array.isArray(value))throw new AdapterContractError("CODEX_PROTOCOL_INVALID","Codex protocol payload is malformed");return value as Record<string,unknown>;
 };
+function readableAgentText(item:Record<string,unknown>):string|undefined {
+  if(item.type!=="agentMessage"||typeof item.text!=="string")return;
+  if(item.moderation===undefined||item.moderation===null)return item.text;
+  const moderation=object(item.moderation);
+  if(moderation.moderated!==false)return;
+  if(moderation.display===undefined||moderation.display===null)return item.text;
+  const display=object(moderation.display);
+  if(display.version===1&&display.mode==="show")return item.text;
+}
 function physical(path:unknown):string {
   try{if(!validText(path,4096)||!isAbsolute(path)||!statSync(path).isDirectory())throw new Error();return realpathSync(path);}catch{throw new AdapterContractError("CODEX_SCOPE_CHANGED","Codex native directory is unavailable or changed");}
 }
@@ -62,7 +73,7 @@ export class CodexStdioTransport implements CodexRpcTransport {
   private closed=false;
   private readonly rootExited:Promise<void>;
   private localDisconnect?:Promise<LocalRuntimeDisconnect>;
-  private constructor(private readonly child:ChildProcessWithoutNullStreams) {
+  private constructor(private readonly child:ChildProcessWithoutNullStreams,readonly protocolVersion:string) {
     let buffer="";const decoder=new StringDecoder("utf8");
     child.stdout.on("data",(chunk:Buffer)=>{
       if(this.closed)return;buffer+=decoder.write(chunk);
@@ -83,11 +94,12 @@ export class CodexStdioTransport implements CodexRpcTransport {
     let version:string;
     try{version=await readOwnedNativeVersion({executable:scope.executable,workspacePath:scope.workspacePath,environment:{...process.env,CODEX_HOME:scope.codexHome},failure:code=>new AdapterContractError(code==="exit-unconfirmed"?"CODEX_PROBE_EXIT_UNCONFIRMED":"CODEX_RUNTIME_UNAVAILABLE","Codex version probe did not finish safely")});}
     catch(error){throw new AdapterStartError("not-created",error instanceof AdapterContractError&&error.code==="CODEX_PROBE_EXIT_UNCONFIRMED"?error.code:"CODEX_RUNTIME_UNAVAILABLE","Codex executable is unavailable");}
-    if(version!==`codex-cli ${codexAppServerProtocolVersion}`)throw new AdapterStartError("not-created","CODEX_PROTOCOL_VERSION_UNQUALIFIED","Installed Codex version differs from the pinned protocol");
+    const protocolVersion=version.startsWith("codex-cli ")?version.slice("codex-cli ".length):"";
+    if(!qualifiedProtocolVersions.has(protocolVersion))throw new AdapterStartError("not-created","CODEX_PROTOCOL_VERSION_UNQUALIFIED","Installed Codex version has no qualified protocol");
     try{assertDirectory(scope.codexHome,home);assertDirectory(scope.workspacePath,workspace);}
     catch{throw new AdapterStartError("not-created","CODEX_SCOPE_CHANGED","Codex native directory changed during the version probe");}
     admit();
-    return new CodexStdioTransport(spawn(scope.executable,["app-server","--listen","stdio://"],{cwd:scope.workspacePath,shell:false,stdio:["pipe","pipe","pipe"],env:childExecutionEnvironment(process.env,{PWD:scope.workspacePath,CODEX_HOME:scope.codexHome})}));
+    return new CodexStdioTransport(spawn(scope.executable,["app-server","--listen","stdio://"],{cwd:scope.workspacePath,shell:false,stdio:["pipe","pipe","pipe"],env:childExecutionEnvironment(process.env,{PWD:scope.workspacePath,CODEX_HOME:scope.codexHome})}),protocolVersion);
   }
   request(method:string,params:Record<string,unknown>,signal?:AbortSignal):Promise<unknown> {
     if(this.closed||signal?.aborted)return Promise.reject(new AdapterContractError("CODEX_NATIVE_UNREACHABLE","Codex native connection is unavailable"));
@@ -318,7 +330,8 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
   private binding(binding:NativeBinding):void {this.assertScope();if(!isDeepStrictEqual(this.bindings.get(binding.nativeSessionId),binding))throw new AdapterContractError("CODEX_BINDING_SCOPE_CHANGED","Native binding is not registered for this runtime");}
   private validateThread(value:unknown,id?:string):Record<string,unknown> {
     const thread=object(value);const status=object(thread.status);
-    if(!validText(thread.id)||id!==undefined&&thread.id!==id||thread.sessionId!==thread.id||thread.ephemeral!==false||physical(thread.cwd)!==this.workspace||thread.cliVersion!==codexAppServerProtocolVersion||!["notLoaded","idle","active","systemError"].includes(String(status.type))||!Array.isArray(thread.turns))throw new AdapterContractError("CODEX_THREAD_IDENTITY_CHANGED","Native thread identity or scope differs");
+    const protocolVersion=this.transport?.protocolVersion??codexAppServerProtocolVersion;
+    if(!validText(thread.id)||id!==undefined&&thread.id!==id||thread.sessionId!==thread.id||thread.ephemeral!==false||physical(thread.cwd)!==this.workspace||!qualifiedProtocolVersions.has(protocolVersion)||thread.cliVersion!==protocolVersion||!["notLoaded","idle","active","systemError"].includes(String(status.type))||!Array.isArray(thread.turns))throw new AdapterContractError("CODEX_THREAD_IDENTITY_CHANGED","Native thread identity or scope differs");
     this.sources.set(thread.id,["cli","vscode","exec","appServer","unknown"].includes(String(thread.source))?String(thread.source):"unknown");
     return thread;
   }
@@ -367,7 +380,8 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
       const admit=()=>{if(this.disconnected||!turn.acceptsEvents())throw new AdapterContractError("CODEX_NATIVE_RECONCILIATION_REQUIRED","Native event continuity was lost");if(input.providerSessionId)this.binding(this.bindings.get(input.providerSessionId)!);assertAdapterWriteAdmission(input.beforePrompt);this.assertScope();};
       const previous=input.providerSessionId?this.policies.get(input.providerSessionId):undefined;
       const selectedModel=input.model??previous?.model;const selectedEffort=input.reasoningEffort??previous?.reasoningEffort;
-      const response=object(await this.request(input.providerSessionId?"thread/resume":"thread/start",{...(input.providerSessionId?{threadId:input.providerSessionId,excludeTurns:true}:{ephemeral:false,allowProviderModelFallback:false}),cwd:this.workspace,approvalPolicy:this.scope.approvalPolicy,approvalsReviewer:"user",sandbox:this.scope.sandbox,...(selectedModel?{model:selectedModel}:{}),...(previous?{modelProvider:previous.modelProvider}:{}),...(selectedEffort?{config:{model_reasoning_effort:selectedEffort}}:{})},undefined,admit,()=>{creationAttempted=true;}));
+      // The owned server already starts in this workspace. An explicit start cwd can persist project trust.
+      const response=object(await this.request(input.providerSessionId?"thread/resume":"thread/start",{...(input.providerSessionId?{threadId:input.providerSessionId,excludeTurns:true,cwd:this.workspace}:{ephemeral:false,allowProviderModelFallback:false}),approvalPolicy:this.scope.approvalPolicy,approvalsReviewer:"user",sandbox:this.scope.sandbox,...(selectedModel?{model:selectedModel}:{}),...(previous?{modelProvider:previous.modelProvider}:{}),...(selectedEffort?{config:{model_reasoning_effort:selectedEffort}}:{})},undefined,admit,()=>{creationAttempted=true;}));
       const thread=this.validateThread(response.thread,input.providerSessionId);turn.threadId=String(thread.id);
       const binding:NativeBinding={version:1,product:"codex",region:"global",profileId:this.scope.profileId,backendId:this.backendId,runnerId:this.scope.runnerId,nativeStoreRef:this.scope.nativeStoreRef,nativeSessionId:turn.threadId,nativeThreadId:turn.threadId,identityState:"bound",executionRefId:this.scope.executionRefId};
       this.registerBinding(binding);
@@ -409,13 +423,13 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
   private applyNotification(turn:AppServerTurn,method:string,params:Record<string,unknown>):void {
     if(!turn.turnId||!turn.acceptsEvents())return;
     if(method==="turn/completed"){const native=object(params.turn);if(native.id===turn.turnId)this.complete(turn,native);}
-    else if(method==="item/completed"&&params.turnId===turn.turnId){const item=object(params.item);if(item.type==="agentMessage"&&typeof item.text==="string")turn.record({type:"activity",summary:item.text.slice(0,2000)});}
+    else if(method==="item/completed"&&params.turnId===turn.turnId){const text=readableAgentText(object(params.item));if(text!==undefined)turn.record({type:"activity",summary:text.slice(0,2000)});}
   }
   private complete(turn:AppServerTurn,native:Record<string,unknown>):void {
     if(!Array.isArray(native.items)||!["completed","interrupted","failed"].includes(String(native.status)))throw new AdapterContractError("CODEX_PROTOCOL_INVALID","Native completion is malformed");
-    const final=native.items.map(object).findLast(item=>item.type==="agentMessage"&&typeof item.text==="string");
+    const final=native.items.map(object).findLast(item=>item.type==="agentMessage");
     this.expireRequests(turn.threadId,turn.turnId);
-    turn.finish(native.status==="completed"?"completed":native.status==="interrupted"?"cancelled":"failed",typeof final?.text==="string"?final.text:`Codex turn ${String(native.status)}`);
+    turn.finish(native.status==="completed"?"completed":native.status==="interrupted"?"cancelled":"failed",(final&&readableAgentText(final))??`Codex turn ${String(native.status)}`);
   }
   readHandle(ref:NativeBinding):NativeReadHandle {const selected=structuredClone(ref);this.binding(selected);return {binding:structuredClone(selected),scopeFingerprint:this.scope.scopeFingerprint,processState:()=>"unknown",inspect:request=>this.inspect(selected,request)};}
   diagnostics(nativeSessionId:string):Record<string,unknown> {return {nativeThreadId:nativeSessionId,nativeSourceKind:this.sources.get(nativeSessionId)??"unknown"};}
@@ -436,7 +450,7 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
       for(const value of page.data){const turn=object(value);if(!validText(turn.id)||!Array.isArray(turn.items))throw new AdapterContractError("CODEX_PROTOCOL_INVALID","Native history turn is malformed");if(turn.itemsView!==undefined&&turn.itemsView!=="full")gaps.add("TURN_ITEMS_PARTIAL");
         for(const value of turn.items){const item=object(value);if(!validText(item.id)||seen.has(item.id))throw new AdapterContractError("CODEX_PROTOCOL_INVALID","Native history item identity is malformed");seen.add(item.id);
           let text:string|undefined;let kind:"user"|"assistant"|"other"="other";
-          if(item.type==="agentMessage"&&typeof item.text==="string"){text=item.text;kind="assistant";}
+          if(item.type==="agentMessage"){text=readableAgentText(item);kind="assistant";}
           else if(item.type==="userMessage"&&Array.isArray(item.content)){const parts=item.content.map(object);if(parts.every(part=>part.type==="text"&&typeof part.text==="string")){text=parts.map(part=>part.text).join("\n");kind="user";}}
           if(text===undefined){gaps.add("NATIVE_ITEM_UNREPRESENTED");continue;}
           if(entries.length>=500){gaps.add("HISTORY_ENTRY_LIMIT");continue;}const truncated=text.length>16_384;if(truncated)gaps.add("NATIVE_TEXT_TRUNCATED");entries.push({id:item.id,kind,text:text.slice(0,16_384),turnId:turn.id,...(truncated?{truncated:true}:{})});
@@ -514,6 +528,7 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
       rpc=received.request;
       if(this.disconnected||!rpc.isPending())throw new Error();
       const params=object(rpc.params);if(!validText(params.threadId)||!validText(params.turnId)||!validText(params.itemId))throw new Error();
+      if(rpc.method==="item/commandExecution/requestApproval"&&params.kind!=null&&params.kind!=="command"&&params.kind!=="writeStdin")throw new Error();
       if(this.closedTurns.has(hash([params.threadId,params.turnId]))){rpc.cancel();return;}
       const turn=this.writers.get(params.threadId);
       if(turn?.stopping){rpc.cancel();return;}

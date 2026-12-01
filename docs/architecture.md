@@ -1509,16 +1509,20 @@ claims and an inventory report never grant cleanup or signal authority.
 
 ## Internal Codex App Server contracts
 
-The preserved Codex stdio transport is internal to adapters and is pinned to
-0.166.0-alpha.6, checked against that installed CLI's generated schema. Root-only
-bindings require the returned sessionId to equal thread.id; fork roots cannot be
-inferred from a thread id. Thread creation disables provider model fallback.
-Other installed versions and threads created by older versions remain rejected;
-existing stored bindings are not rewritten or adopted. The transport does not
+The Codex stdio transport is internal to adapters. It supports the exact
+0.166.0-alpha.6 and 0.171.0-alpha.13.2 protocol versions checked against their
+generated schemas. The captured executable version must match the thread's
+reported version. Root bindings require sessionId to equal thread.id, and
+thread creation disables provider model fallback. Existing bindings retain
+their recorded identity. The transport does not
 register a backend, open a session or
 qualify a native capability by being present. Physical home/workspace identity is
 captured before an owned, bounded version probe and checked again before the
 app-server child starts. Both children use the shared execution environment.
+
+When the provider supplies a message display restriction, activity and history
+use only text that can be displayed. A withheld item makes its history page
+partial. Dedicated human command approvals require their own verified capability.
 
 The transport retains bounded UTF-8 JSON framing, correlated requests and original
 live callback ownership. A root exit rejects pending requests independently of
