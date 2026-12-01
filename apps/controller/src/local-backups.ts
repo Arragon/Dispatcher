@@ -1,27 +1,39 @@
 import {lstatSync} from "node:fs";
 import {join,resolve} from "node:path";
-import {acquireInstanceLock,createDispatcherBackup,restoreDispatcherBackup,readRestoreReview,DATABASE_ARCHIVE_MARKER} from "@dispatcher/persistence";
+import {acquireInstanceLock,assertDatabaseLocationOperational,createDispatcherBackup,restoreDispatcherBackup,readRestoreReview,DATABASE_ARCHIVE_MARKER,type OfflineBackupOrigin} from "@dispatcher/persistence";
 import {isDeepStrictEqual} from "node:util";
-import {copyStableDatabaseSnapshot} from "./database-snapshot.js";
+import {backupDirectoryIdentity,copyStableDatabaseSnapshot} from "./database-snapshot.js";
+import {readQuiescentRestoreSource,sealLocalBackupSource} from "./restore-activation.js";
 
 export async function createLocalDatabaseBackup(
   dataDirectory: string,
   bundleDirectory: string,
-  options: { online?: boolean } = {},
+  options: { online?: boolean; sealForRestore?: boolean; confirmed?: boolean } = {},
 ) {
+  if (options.sealForRestore && (!options.confirmed || options.online)) throw Error("RESTORE_SEAL_OFFLINE_CONFIRMATION_REQUIRED");
   const root=resolve(dataDirectory),source=join(root,"dispatcher.sqlite"),file=lstatSync(source);
   if(!file.isFile()||file.isSymbolicLink()||file.nlink!==1)throw Error("DATABASE_PATH_UNSAFE");
-  const archive = async (path: string) => ({
+  if (options.sealForRestore) assertDatabaseLocationOperational(source);
+  const archive = async (path: string, offlineOrigin?: OfflineBackupOrigin) => ({
     scope: "database-only" as const,
     secretStoreIncluded: false,
     nativeStorageIncluded: false,
-    manifest: await createDispatcherBackup(path, resolve(bundleDirectory), options),
+    manifest: await createDispatcherBackup(path, resolve(bundleDirectory), { ...options, ...(offlineOrigin ? { offlineOrigin } : {}) }),
   });
   if (options.online) return archive(source);
   const ownership=acquireInstanceLock(root);
   try{
-    const snapshot=copyStableDatabaseSnapshot(source,2*1024*1024*1024);
-    try{return await archive(snapshot.path);}finally{snapshot.close();}
+    const ownedSource = join(ownership.dataDirectory, "dispatcher.sqlite");
+    if (options.sealForRestore) assertDatabaseLocationOperational(ownedSource);
+    const identity = options.sealForRestore ? backupDirectoryIdentity(ownership.dataDirectory) : undefined;
+    const snapshot=copyStableDatabaseSnapshot(ownedSource,2*1024*1024*1024);
+    try{
+      if (!identity) return await archive(snapshot.path);
+      const origin = readQuiescentRestoreSource(snapshot.path, identity);
+      const result = await archive(snapshot.path, origin);
+      sealLocalBackupSource(ownership.dataDirectory, origin, result.manifest.sha256);
+      return { ...result, sourceSealed: true as const };
+    }finally{snapshot.close();}
   }finally{ownership.release();}
 }
 export function restoreLocalDatabase(bundleDirectory:string,targetDirectory:string,options:{execute?:boolean;confirmed?:boolean}={}){

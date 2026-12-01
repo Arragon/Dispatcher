@@ -294,9 +294,35 @@ main/WAL copy, each capped at 2 GiB. Restore defaults to
 preview, rejects an existing target, and execution preserves both filesystem and
 database reconciliation barriers. Only its new staging copy may upgrade schema.
 It never downgrades or removes source triggers. A target won by another owner is
-left intact. `applied: true` means a blocked copy was prepared; it cannot start
-Controller yet. Qualified reconciliation/activation, native/credential recovery
-and the real macOS recovery drill remain pending. Do not remove barriers manually.
+left intact. `applied: true` means a blocked copy was prepared. Follow an eligible
+handover below before serving from it. Native/credential recovery and the
+full macOS disaster recovery drill have separate prerequisites.
+
+For a planned move on the same host, stop the original Controller and let
+its work settle. The following backup seals the original data directory
+against startup, including attempts by its installed service. Confirm only
+when you are ready to switch to a new directory. The seal requires the current
+database schema, no active or uncertain execution, no retained native bindings,
+and no unresolved incoming messages, outgoing notifications or delivery intents.
+This path requires the embedded Runner and leaves installations with enabled
+messaging or RHIZA ingress for their external reconciliation workflow.
+
+```bash
+pnpm dispatcher -- backup --data-dir /absolute/original --out /absolute/handover-bundle --seal-for-restore --confirm
+pnpm dispatcher -- restore --bundle /absolute/handover-bundle --target-data-dir /absolute/restored --execute --confirm
+pnpm dispatcher -- restore --activate --source-data-dir /absolute/original --target-data-dir /absolute/restored
+pnpm dispatcher -- restore --activate --source-data-dir /absolute/original --target-data-dir /absolute/restored --confirm
+pnpm dispatcher -- serve --data-dir /absolute/restored --with-runner
+```
+
+The preview verifies that the prepared copy has the same database contents as
+the sealed original. Confirmation assigns
+the seal to that copy and enables only that directory. If interrupted, repeat
+the confirmation with the same paths. Keep the original directory and its
+startup seal. The command preserves the original SQLite data and leaves starting
+the restored Controller explicit. Credentials and native files require their
+own recovery. Ordinary and online backups lack the seal required by this path,
+as do backups whose original data directory is lost or changed.
 
 Use `restore --review` after preparing the copy. It lists saved runs, pending
 and failed notifications, native bindings and unresolved commands, and

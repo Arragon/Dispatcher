@@ -1,10 +1,37 @@
 import {closeSync,constants,fstatSync,lstatSync,mkdtempSync,openSync,readSync,rmSync,writeSync} from "node:fs";
+import {createHash} from "node:crypto";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {isDeepStrictEqual} from "node:util";
-import {DatabaseCompatibilityError} from "@dispatcher/persistence";
+import {DatabaseCompatibilityError,INSTANCE_LOCK_FILE} from "@dispatcher/persistence";
 function present(path:string):boolean {
   try{lstatSync(path);return true;}catch(error){if(error&&typeof error==="object"&&"code" in error&&error.code==="ENOENT")return false;throw error;}
+}
+
+export function backupDirectoryIdentity(directory: string) {
+  const identify = (path: string, isDirectory: boolean) => {
+    const stat = lstatSync(path, { bigint: true });
+    if ((isDirectory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n) ||
+        (stat.mode & 0o022n) !== 0n || (process.getuid && stat.uid !== BigInt(process.getuid()))) {
+      throw Error("RESTORE_ACTIVATION_DIRECTORY_UNSAFE");
+    }
+    return [stat.dev.toString(), stat.ino.toString()];
+  };
+  return createHash("sha256").update(JSON.stringify([directory, identify(directory, true),
+    identify(join(directory, "dispatcher.sqlite"), false), identify(join(directory, INSTANCE_LOCK_FILE), false),
+  ])).digest("hex");
+}
+
+export function snapshotFileHash(path:string):string {
+  const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  try{
+    if(!fstatSync(fd).isFile())throw new DatabaseCompatibilityError("DIAGNOSTIC_SNAPSHOT_INVALID");
+    const digest=createHash("sha256"),chunk=Buffer.alloc(64*1024);
+    for(let bytes=readSync(fd,chunk,0,chunk.length,null);bytes;bytes=readSync(fd,chunk,0,chunk.length,null)){
+      digest.update(chunk.subarray(0,bytes));
+    }
+    return digest.digest("hex");
+  }finally{closeSync(fd);}
 }
 export function copyStableDatabaseSnapshot(path:string,maxFileBytes=256*1024*1024):{path:string;close():void}{
   const temporary=mkdtempSync(join(tmpdir(),"dispatcher-doctor-snapshot-")),descriptors:number[]=[],copies:Array<{source:string;fd:number;before:ReturnType<typeof signature>}>=[];

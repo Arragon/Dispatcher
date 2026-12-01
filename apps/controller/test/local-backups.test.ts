@@ -1,6 +1,6 @@
 import {spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {existsSync,mkdtempSync,readFileSync,renameSync,rmSync,writeFileSync} from "node:fs";
+import {existsSync,mkdtempSync,readFileSync,realpathSync,renameSync,rmSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {DatabaseSync} from "node:sqlite";
@@ -8,8 +8,11 @@ import {fileURLToPath} from "node:url";
 import {afterEach,describe,expect,it} from "vitest";
 import {DeliveryService,FakeScmConnector,ConnectorError,pullRequestIntent} from "@dispatcher/integrations";
 import type {Run,VerificationEvidence} from "@dispatcher/domain";
-import {DispatcherDatabase,migrations,inspectDispatcherDatabase,acquireInstanceLock,databaseWriterProtocol} from "@dispatcher/persistence";
+import {DispatcherDatabase,migrations,inspectDispatcherDatabase,acquireInstanceLock,databaseWriterProtocol,
+  approveOfflineRestoreHandover,identifyRestoreReconciliationTarget,readOfflineRestoreHandover} from "@dispatcher/persistence";
+import {backupDirectoryIdentity,copyStableDatabaseSnapshot} from "../src/database-snapshot.js";
 import {createLocalDatabaseBackup,restoreLocalDatabase} from "../src/local-backups.js";
+import {activateOfflineRestore} from "../src/restore-activation.js";
 import {observeRestoredGitHubPullRequest,reconcileRestoredGitHubPullRequest} from "../src/restore-github.js";
 import {observeRestoredLinearComment,reconcileRestoredLinearComment} from "../src/restore-linear.js";
 
@@ -47,6 +50,104 @@ describe("offline database backup and restore preparation",()=>{
   const run=(args:string[])=>spawnSync(process.execPath,["--import","tsx",cli,...args],{timeout:5000});const backup=run(["backup","--data-dir",f.directory,"--out",bundle]);expect(backup.status,backup.stderr.toString()).toBe(0);expect(JSON.parse(backup.stdout.toString())).toMatchObject({scope:"database-only"});
   const preview=run(["restore","--bundle",bundle,"--target-data-dir",target]);expect(preview.status,preview.stderr.toString()).toBe(0);expect(JSON.parse(preview.stdout.toString())).toMatchObject({applied:false,reconciliationRequired:true});expect(existsSync(target)).toBe(false);
   const execute=run(["restore","--bundle",bundle,"--target-data-dir",target,"--execute","--confirm"]);expect(execute.status,execute.stderr.toString()).toBe(0);expect(JSON.parse(execute.stdout.toString())).toMatchObject({applied:true,reconciliationRequired:true});
+ });
+ it("hands a stopped, unchanged installation to one prepared restore through the CLI",async()=>{
+  const directory=root(), source=join(directory,"dispatcher.sqlite"), now=new Date().toISOString();
+  const database=new DispatcherDatabase(source);
+  database.writeCanonicalTask("retained-task",0,{id:"retained-task",revision:1,state:"BACKLOG"},now);
+  database.close();
+  const bundle=join(root(),"bundle"), target=join(root(),"target"), other=join(root(),"other");
+  const ordinary=join(root(),"ordinary"), unsealed=join(root(),"unsealed");
+  await createLocalDatabaseBackup(directory,ordinary);
+  restoreLocalDatabase(ordinary,unsealed,{execute:true,confirmed:true});
+  const originalHash=hash(source), marker=source+".restore-pending";
+  const cli=fileURLToPath(new URL("../src/cli.ts",import.meta.url));
+  const activate=(copy:string,confirmed=true)=>spawnSync(process.execPath,["--import","tsx",cli,"restore","--activate",
+   "--source-data-dir",directory,"--target-data-dir",copy,...(confirmed?["--confirm"]:[])],{timeout:5000});
+  const unqualified=activate(unsealed);
+  expect(unqualified.status).toBe(1);expect(unqualified.stderr.toString()).toContain("RESTORE_OFFLINE_ORIGIN_REQUIRED");
+  expect(existsSync(marker)).toBe(false);
+  const seal=spawnSync(process.execPath,["--import","tsx",cli,"backup","--data-dir",directory,
+    "--out",bundle,"--seal-for-restore","--confirm"],{timeout:5000});
+  expect(seal.status,seal.stderr.toString()).toBe(0);
+  expect(JSON.parse(seal.stdout.toString())).toMatchObject({sourceSealed:true});
+  expect(()=>new DispatcherDatabase(source)).toThrow("RESTORE_RECONCILIATION_REQUIRED");
+  const sealed=readFileSync(marker,"utf8");
+  for(const copy of [target,other])restoreLocalDatabase(bundle,copy,{execute:true,confirmed:true});
+  const preview=activate(target,false);
+  expect(preview.status,preview.stderr.toString()).toBe(0);
+  expect(JSON.parse(preview.stdout.toString())).toMatchObject({state:"ready"});
+  expect(readFileSync(marker,"utf8")).toBe(sealed);
+  const lock=acquireInstanceLock(directory);
+  try{
+   const busy=activate(target);
+   expect(busy.status).toBe(1);expect(busy.stderr.toString()).toContain("DATA_DIRECTORY_IN_USE");
+  }finally{lock.release();}
+  const done=activate(target);
+  expect(done.status,done.stderr.toString()).toBe(0);
+  expect(JSON.parse(done.stdout.toString())).toMatchObject({state:"activated"});
+  expect(hash(source)).toBe(originalHash);
+  expect(existsSync(marker)).toBe(true);
+  expect(()=>new DispatcherDatabase(source)).toThrow("RESTORE_RECONCILIATION_REQUIRED");
+  const restored=new DispatcherDatabase(join(target,"dispatcher.sqlite"));
+  try{expect(restored.getCanonicalTask("retained-task")).toMatchObject({revision:1,document:{state:"BACKLOG"}});}
+  finally{restored.close();}
+  expect(JSON.parse(activate(target).stdout.toString())).toMatchObject({state:"already-activated"});
+  const blocked=activate(other);
+  expect(blocked.status).toBe(1);expect(blocked.stderr.toString()).toContain("RESTORE_SOURCE_ALREADY_FENCED");
+  expect(inspectDispatcherDatabase(join(other,"dispatcher.sqlite")).reconciliationRequired).toBe(true);
+ });
+ it("retries a paired handover around database approval and leaves a changed target guarded",async()=>{
+  const directory=root(), source=join(directory,"dispatcher.sqlite"), bundle=join(root(),"bundle"), target=join(root(),"target");
+  const database=new DispatcherDatabase(source);
+  database.close();
+  const sealed=await createLocalDatabaseBackup(directory,bundle,{sealForRestore:true,confirmed:true});
+  restoreLocalDatabase(bundle,target,{execute:true,confirmed:true});
+  const targetPath=join(target,"dispatcher.sqlite"), targetIdentity=backupDirectoryIdentity(realpathSync(target));
+  const args={sourceDirectory:directory,targetDirectory:target,confirmed:true};
+  const changeTarget=(add:boolean)=>{
+   const db=new DatabaseSync(targetPath);
+   try{
+    db.function("dispatcher_writer_protocol",{deterministic:true},()=>databaseWriterProtocol(db));
+    if(add)db.exec("INSERT INTO entities(kind,id,document_json,updated_at) VALUES ('fixture','drift','{}','now')");
+    else db.exec("DELETE FROM entities WHERE kind='fixture' AND id='drift'");
+   }finally{db.close();}
+  };
+  changeTarget(true);
+  expect(()=>activateOfflineRestore(args)).toThrow("RESTORE_ACTIVATION_TARGET_CHANGED");
+  expect(readFileSync(source+".restore-pending","utf8")).toContain("offline-restore-seal");
+  changeTarget(false);
+
+  // Model a crash after assigning the source fence, then after committing
+  // the target approval, without exposing the target to a regular opener.
+  writeFileSync(source+".restore-pending",JSON.stringify({version:1,kind:"offline-restore-handover",
+   targetIdentity,snapshotSha256:sealed.manifest.sha256})+"\n");
+  expect(activateOfflineRestore({...args,confirmed:false})).toMatchObject({state:"ready"});
+  const sourceLock=acquireInstanceLock(directory),targetLock=acquireInstanceLock(target);
+  const snapshot=copyStableDatabaseSnapshot(source);
+  try{
+   approveOfflineRestoreHandover(target,identifyRestoreReconciliationTarget(target),targetIdentity,
+    readOfflineRestoreHandover(targetPath,targetIdentity),snapshot.path);
+  }finally{snapshot.close();targetLock.release();sourceLock.release();}
+  expect(()=>new DispatcherDatabase(targetPath)).toThrow("RESTORE_RECONCILIATION_REQUIRED");
+  changeTarget(true);
+  expect(()=>activateOfflineRestore(args)).toThrow("RESTORE_ACTIVATION_TARGET_CHANGED");
+  expect(existsSync(targetPath+".restore-pending")).toBe(true);
+  changeTarget(false);
+  expect(activateOfflineRestore(args)).toMatchObject({state:"activated"});
+  expect(existsSync(targetPath+".restore-pending")).toBe(false);
+ });
+ it("keeps the owner unsealed when a configured messaging route has unqualified effects",async()=>{
+  const directory=root(), source=join(directory,"dispatcher.sqlite");
+  const database=new DispatcherDatabase(source);
+  try{database.writeConfigState(0,{schemaVersion:1,updatedAt:new Date().toISOString(),document:{
+   connectors:[{kind:"messaging",enabled:true}],
+  }});}finally{database.close();}
+  const bundle=join(root(),"bundle");
+  await expect(createLocalDatabaseBackup(directory,bundle,{sealForRestore:true,confirmed:true}))
+   .rejects.toThrow("RESTORE_EXTERNAL_ROUTING_REQUIRES_RECONCILIATION");
+  expect(existsSync(source+".restore-pending")).toBe(false);
+  expect(existsSync(bundle)).toBe(false);
  });
 });
 

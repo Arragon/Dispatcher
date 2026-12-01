@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, fsyncSync, openSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, openSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { acquireInstanceLock, assertDatabaseLocationOperational, assertDatabaseOperational, assertDatabaseSchema, createDispatcherBackup, databaseWriterProtocol, inspectDispatcherDatabase, migrations, restoreDispatcherBackup } from "@dispatcher/persistence";
-import { copyStableDatabaseSnapshot } from "./database-snapshot.js";
+import { copyStableDatabaseSnapshot, snapshotFileHash } from "./database-snapshot.js";
 import { assertLaunchAgentDefinition, launchdPlist, statusLaunchAgent, type LaunchAgentDefinition, type LaunchctlExecutor } from "./launchd.js";
 import { assertControllerReleaseBinding, bindControllerRelease, verifyControllerRelease } from "./release-manifest.js";
 
@@ -11,14 +11,10 @@ interface Input { current: LaunchAgentDefinition; plistPath: string; targetRelea
 export interface DatabaseFacts { schemaVersion: number; writerProtocol: number; mainSha256: string; walSha256: string | null; tasks: number; runs: number; sessions: number }
 export interface ServiceUpgradePlan { version: 1; id: string; scope: "offline-service-upgrade-preparation"; plistPath: string; previous: LaunchAgentDefinition; candidate: LaunchAgentDefinition; backupDirectory: string; database: DatabaseFacts; installedDefinitionChanged: false; activationRequired: true; restoreReconciliationRequired: true }
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
-function fileHash(path: string): string {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK), digest = createHash("sha256"), chunk = Buffer.alloc(64 * 1024);
-  try { if (!fstatSync(fd).isFile()) throw Error("SERVICE_UPGRADE_DATA_UNVERIFIED"); for (;;) { const bytes = readSync(fd, chunk, 0, chunk.length, null); if (!bytes) break; digest.update(chunk.subarray(0, bytes)); } return digest.digest("hex"); } finally { closeSync(fd); }
-}
 function inside(root: string, path: string): boolean { const part = relative(root, path); return part === "" || part !== ".." && !part.startsWith(`..${sep}`) && !isAbsolute(part); }
 function durableFile(path: string, content: string): void { const fd = openSync(path, "wx", 0o600); try { writeFileSync(fd, content); fsyncSync(fd); } finally { closeSync(fd); } }
 export function inspectUpgradeSnapshot(path: string): DatabaseFacts {
-  const mainSha256 = fileHash(path), walSha256 = existsSync(`${path}-wal`) ? fileHash(`${path}-wal`) : null, db = new DatabaseSync(path, { readOnly: true });
+  const mainSha256 = snapshotFileHash(path), walSha256 = existsSync(`${path}-wal`) ? snapshotFileHash(`${path}-wal`) : null, db = new DatabaseSync(path, { readOnly: true });
   try {
     assertDatabaseSchema(db, migrations); assertDatabaseOperational(db);
     const state = inspectDispatcherDatabase(path);

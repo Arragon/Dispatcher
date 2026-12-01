@@ -1,0 +1,177 @@
+import { randomUUID } from "node:crypto";
+import { closeSync, constants, fstatSync, fsyncSync, openSync, readFileSync,
+  realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { join, sep } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
+import { acquireInstanceLock, approveOfflineRestoreHandover, DATABASE_ARCHIVE_MARKER,
+  identifyRestoreReconciliationTarget, readOfflineRestoreHandover, RESTORE_PREPARED_MARKER,
+  verifyOfflineRestoreContents, type OfflineBackupOrigin,
+} from "@dispatcher/persistence";
+import { backupDirectoryIdentity, copyStableDatabaseSnapshot } from "./database-snapshot.js";
+import { inspectUpgradeSnapshot } from "./service-upgrade.js";
+
+function readMarker(path: string): string | undefined {
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.nlink !== 1 || info.size > 4096 || (info.mode & 0o022) !== 0 ||
+        (process.getuid && info.uid !== process.getuid())) throw Error("RESTORE_ACTIVATION_MARKER_INVALID");
+    return readFileSync(fd, "utf8");
+  } finally { closeSync(fd); }
+}
+
+function sync(path: string, directory = false): void {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | (directory ? constants.O_DIRECTORY : 0));
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+function writeSourceFence(directory: string, marker: string, contents: string, previous: string | undefined) {
+  const staging = join(directory, `.restore-handover-${randomUUID()}.tmp`);
+  writeFileSync(staging, contents, { flag: "wx", mode: 0o600 });
+  let installed = false;
+  try {
+    sync(staging);
+    if (readMarker(marker) !== previous) throw Error("RESTORE_SOURCE_ALREADY_FENCED");
+    // The source instance lock covers both this replacement and CLI startup.
+    renameSync(staging, marker);
+    installed = true;
+    sync(directory, true);
+  } finally {
+    if (!installed) unlinkSync(staging);
+  }
+}
+
+function sealText(identity: string, snapshotSha256: string) {
+  return JSON.stringify({ version: 1, kind: "offline-restore-seal", identity, snapshotSha256 }) + "\n";
+}
+
+/** The caller owns the stopped source from snapshot capture through publication of this fence. */
+export function sealLocalBackupSource(directory: string, origin: OfflineBackupOrigin, snapshotSha256: string) {
+  const identity = backupDirectoryIdentity(directory), path = join(directory, "dispatcher.sqlite");
+  const snapshot = copyStableDatabaseSnapshot(path, 2 * 1024 * 1024 * 1024);
+  try {
+    if (!isDeepStrictEqual(origin, readQuiescentRestoreSource(snapshot.path, identity)) ||
+        identity !== backupDirectoryIdentity(directory)) throw Error("RESTORE_ACTIVATION_SOURCE_CHANGED");
+    writeSourceFence(directory, path + ".restore-pending", sealText(identity, snapshotSha256), undefined);
+  } finally { snapshot.close(); }
+}
+
+export function readQuiescentRestoreSource(path: string, identity: string) {
+  let state: ReturnType<typeof inspectUpgradeSnapshot>;
+  try { state = inspectUpgradeSnapshot(path); }
+  catch (error) {
+    if (error instanceof Error && error.message === "SERVICE_UPGRADE_NOT_QUIESCENT") {
+      throw Error("RESTORE_SOURCE_NOT_QUIESCENT", { cause: error });
+    }
+    throw error;
+  }
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    if (db.prepare(`SELECT 1 FROM config_state c WHERE
+      json_extract(c.document_json,'$.integrations.slack.enabled')=1 OR
+      json_extract(c.document_json,'$.rhizaIngress.enabled')=1 OR
+      EXISTS(SELECT 1 FROM json_each(c.document_json,'$.connectors')
+        WHERE json_extract(value,'$.kind')='messaging' AND json_extract(value,'$.enabled')=1) OR
+      EXISTS(SELECT 1 FROM json_each(c.document_json,'$.runners') WHERE json_extract(value,'$.mode')='remote')
+      LIMIT 1`).get()) throw Error("RESTORE_EXTERNAL_ROUTING_REQUIRES_RECONCILIATION");
+    if (db.prepare("SELECT 1 FROM inbox_events WHERE status<>'PROCESSED' LIMIT 1").get() ||
+        db.prepare("SELECT 1 FROM interaction_commands WHERE json_extract(document_json,'$.nativeReceipt.state')='queued' LIMIT 1").get() ||
+        db.prepare(`SELECT 1 FROM entities WHERE
+          (kind IN ('scm-pr-intent','local-git-delivery','git-push-delivery','native-snapshot-commit','native-snapshot-push')
+            AND COALESCE(json_extract(document_json,'$.state'),'UNKNOWN')<>'COMPLETE') OR
+          (kind='messaging-inbox' AND COALESCE(json_extract(document_json,'$.status'),'UNKNOWN')
+            NOT IN ('DONE','IGNORED','DEAD_LETTER')) OR
+          (kind='task-publication' AND json_extract(document_json,'$.receipt.state')='TASK_CREATED'
+            AND json_extract(document_json,'$.draft.startMode')='dispatch') OR
+          (kind='delivery-feedback' AND COALESCE(json_extract(document_json,'$.status'),'UNKNOWN') NOT IN ('SENT','OBSOLETE'))
+          LIMIT 1`).get()) throw Error("RESTORE_SOURCE_NOT_QUIESCENT");
+    return { identity, mainSha256: state.mainSha256, walSha256: state.walSha256 };
+  } finally { db.close(); }
+}
+
+/** Hands over a stopped database. The original data remains fenced and byte intact. */
+export function activateOfflineRestore(input: {
+  sourceDirectory: string; targetDirectory: string; confirmed: boolean;
+}) {
+  const source = realpathSync(input.sourceDirectory), target = realpathSync(input.targetDirectory);
+  if (source === target || source.startsWith(target + sep) || target.startsWith(source + sep)) {
+    throw Error("RESTORE_ACTIVATION_DIRECTORIES_OVERLAP");
+  }
+  const sourceIdentity = backupDirectoryIdentity(source), targetIdentity = backupDirectoryIdentity(target);
+  const [first, second] = [source, target].sort() as [string, string];
+  const firstLock = acquireInstanceLock(first);
+  try {
+    const secondLock = acquireInstanceLock(second);
+    try {
+      const assertDirectories = () => {
+        if (sourceIdentity !== backupDirectoryIdentity(source) || targetIdentity !== backupDirectoryIdentity(target)) {
+          throw Error("RESTORE_REVIEW_SOURCE_CHANGED");
+        }
+      };
+      assertDirectories();
+      if ([source, target].some(directory => readMarker(join(directory, DATABASE_ARCHIVE_MARKER)) !== undefined)) {
+        throw Error("RESTORE_ACTIVATION_NOT_PREPARED");
+      }
+      const sourcePath = join(source, "dispatcher.sqlite"), targetPath = join(target, "dispatcher.sqlite");
+      const sourceMarker = sourcePath + ".restore-pending", targetMarker = targetPath + ".restore-pending";
+      const targetMarkerBefore = readMarker(targetMarker);
+      if (targetMarkerBefore !== undefined && targetMarkerBefore !== RESTORE_PREPARED_MARKER) {
+        throw Error("RESTORE_ACTIVATION_NOT_PREPARED");
+      }
+      const targetSnapshot = copyStableDatabaseSnapshot(targetPath, 2 * 1024 * 1024 * 1024);
+      let sourceSnapshot: ReturnType<typeof copyStableDatabaseSnapshot> | undefined;
+      try {
+        const plan = readOfflineRestoreHandover(targetSnapshot.path, targetIdentity);
+        if ((!plan.databaseApproved && targetMarkerBefore === undefined) || plan.origin.identity !== sourceIdentity) {
+          throw Error("RESTORE_ACTIVATION_ORIGIN_MISMATCH");
+        }
+        const { snapshotSha256 } = plan;
+        const seal = sealText(sourceIdentity, snapshotSha256);
+        const fence = JSON.stringify({ version: 1, kind: "offline-restore-handover", targetIdentity, snapshotSha256 }) + "\n";
+        const existingFence = readMarker(sourceMarker);
+        if (existingFence === undefined) throw Error("RESTORE_ACTIVATION_SOURCE_UNFENCED");
+        if (existingFence !== seal && existingFence !== fence) throw Error("RESTORE_SOURCE_ALREADY_FENCED");
+        if (plan.databaseApproved && existingFence !== fence) throw Error("RESTORE_ACTIVATION_SOURCE_UNFENCED");
+        if (plan.databaseApproved && targetMarkerBefore === undefined) {
+          return { version: 1 as const, state: "already-activated" as const, snapshotSha256 };
+        }
+
+        sourceSnapshot = copyStableDatabaseSnapshot(sourcePath, 2 * 1024 * 1024 * 1024);
+        if (!isDeepStrictEqual(plan.origin, readQuiescentRestoreSource(sourceSnapshot.path, sourceIdentity))) {
+          throw Error("RESTORE_ACTIVATION_SOURCE_CHANGED");
+        }
+        const targetProof = identifyRestoreReconciliationTarget(target);
+        assertDirectories();
+        // A committed approval can be retried while the target is still
+        // fenced. Verify its current contents, rather than an earlier copy.
+        verifyOfflineRestoreContents(plan.databaseApproved ? targetPath : targetSnapshot.path, sourceSnapshot.path, targetIdentity);
+        if (!input.confirmed) return { version: 1 as const, state: "ready" as const, snapshotSha256 };
+        if (existingFence === seal) writeSourceFence(source, sourceMarker, fence, seal);
+        else {
+          sync(sourceMarker);
+          sync(source, true);
+        }
+        assertDirectories();
+        if (!plan.databaseApproved) {
+          approveOfflineRestoreHandover(target, targetProof, targetIdentity, plan, sourceSnapshot.path);
+        }
+        assertDirectories();
+        if (!isDeepStrictEqual(identifyRestoreReconciliationTarget(target), targetProof) ||
+            readMarker(sourceMarker) !== fence || readMarker(targetMarker) !== RESTORE_PREPARED_MARKER) {
+          throw Error("RESTORE_REVIEW_SOURCE_CHANGED");
+        }
+        unlinkSync(targetMarker);
+        sync(target, true);
+        return { version: 1 as const, state: "activated" as const, snapshotSha256 };
+      } finally {
+        try { sourceSnapshot?.close(); } finally { targetSnapshot.close(); }
+      }
+    } finally { secondLock.release(); }
+  } finally { firstLock.release(); }
+}

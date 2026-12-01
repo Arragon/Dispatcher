@@ -24,6 +24,7 @@ import {inspectLocalController} from "./doctor.js";
 import {createControllerLogDestination} from "./controller-logs.js";
 import {createLocalDatabaseBackup,restoreLocalDatabase,reviewLocalRestore} from "./local-backups.js";
 import {observeRestoredGitHubPullRequest,reconcileRestoredGitHubPullRequest} from "./restore-github.js";
+import {activateOfflineRestore} from "./restore-activation.js";
 import {observeRestoredLinearComment,reconcileRestoredLinearComment} from "./restore-linear.js";
 import {assertControllerReleaseBinding,bindControllerRelease,SERVICE_RELEASE_ADMISSION_VERSION} from "./release-manifest.js";
 import {prepareServiceUpgrade} from "./service-upgrade.js";
@@ -193,7 +194,10 @@ async function main(): Promise<void> {
       throw Error("Use backup --data-dir <directory> --out <new-bundle-directory> [--online]");
     }
     try {
-      const result = await createLocalDatabaseBackup(dataDirectory(args), out, { online: args.includes("--online") });
+      const result = await createLocalDatabaseBackup(dataDirectory(args), out, {
+        online: args.includes("--online"), sealForRestore: args.includes("--seal-for-restore"),
+        confirmed: args.includes("--confirm"),
+      });
       console.log(JSON.stringify(result, null, 2));
     } catch (error) {
       if (error instanceof Error && error.message === "ONLINE_BACKUP_WAL_REQUIRED") {
@@ -211,6 +215,17 @@ async function main(): Promise<void> {
     const resolveSecret = (reference: string) => createDefaultSecretStore({ dataDirectory: dataDirectory(args) })
       .resolve(reference, { principal: "controller", purpose: "integration" });
     const githubReview = args.includes("--github-run"), linearReview = args.includes("--linear-outbox");
+    if (args.includes("--activate")) {
+      const source = flag(args, "--source-data-dir");
+      if (!source || source.startsWith("--") || !target || target.startsWith("--") || githubReview || linearReview ||
+          ["--bundle", "--review", "--reconcile", "--execute", "--credential-ref"].some(value => args.includes(value))) {
+        throw Error("Use restore --activate --source-data-dir <stopped-source> --target-data-dir <prepared-directory> [--confirm]");
+      }
+      console.log(JSON.stringify(activateOfflineRestore({
+        sourceDirectory: source, targetDirectory: target, confirmed: args.includes("--confirm"),
+      }), null, 2));
+      return;
+    }
     if (args.includes("--reconcile")) {
       const id = flag(args, githubReview ? "--github-run" : "--linear-outbox");
       if (!target || target.startsWith("--") || githubReview === linearReview || !id || id.startsWith("--") ||

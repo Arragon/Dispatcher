@@ -183,6 +183,15 @@ Controller keeps its directory lock. Both modes use the same archive format:
 preview creates no target, execution prepares only a new directory behind both
 restore barriers. Credentials and native provider storage stay outside this
 database-only artifact; no reconciliation or runtime activation is implied.
+For an explicitly sealed offline backup, the stopped source holds directory
+ownership through snapshot capture and durable placement of a startup fence.
+The archive binds the source identity and original SQLite main/WAL fingerprints.
+Activation acquires both directory locks and checks the exact quiescent source
+and the target's logical contents. It assigns the source fence to one prepared
+target and rechecks database equality in the transaction that records target
+approval and removes its SQLite barrier. It removes the target filesystem
+barrier last. An interrupted switch verifies the same source and target again.
+The source startup fence remains in force.
 The restore review reads a private snapshot of a prepared target and reports
 identity and state for saved execution and external operations. Both restore
 barriers remain in force. These records do not settle effects after the backup.
