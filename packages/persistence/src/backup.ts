@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { isGitDeliveryTarget } from "@dispatcher/domain";
+import { isGitDeliveryTarget, type DeliveryEvidence } from "@dispatcher/domain";
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
@@ -123,50 +123,168 @@ export function readRestoreReview(path: string) {
   });
 }
 
+const GITHUB_RECONCILIATION_KIND = "restore-github-pr-receipt";
+
+function object(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function githubRestoreDocument(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== "string" || raw.length > 1048576) return {};
+  try { return object(JSON.parse(raw)); }
+  catch (cause) { throw Error("RESTORE_GITHUB_IDENTITY_UNCONFIRMED", { cause }); }
+}
+
+function githubRestoreEntity(db: DatabaseSync, kind: string, id: string) {
+  return githubRestoreDocument(db.prepare(`
+    SELECT CASE WHEN length(CAST(document_json AS BLOB))<=1048576 THEN document_json END AS document
+    FROM entities WHERE kind=? AND id=?
+  `).get(kind, id)?.document);
+}
+
 export function readRestoreGitHubIdentity(path: string, runId: string) {
-  return withPreparedRestore(path, (db, _schemaVersion, snapshotSha256) => {
-    const query = db.prepare(`
-      SELECT CASE WHEN length(CAST(document_json AS BLOB))<=1048576 THEN document_json END AS document
-      FROM entities WHERE kind=? AND id=?
-    `);
-    const object = (value: unknown): Record<string, unknown> =>
-      value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-    const read = (kind: string) => {
-      const raw = query.get(kind, runId)?.document;
-      return typeof raw === "string" ? object(JSON.parse(raw)) : {};
-    };
-    const run = read("run"), result = read("run-result"), selection = read("run-delivery-selection");
-    const push = object(result.push), target = selection.target;
-    const generation = run.generation;
-    if (run.id !== runId || typeof run.taskId !== "string" || typeof generation !== "number" ||
-        !Number.isSafeInteger(generation) || generation < 1 ||
-        result.version !== 1 || result.runId !== runId || result.taskId !== run.taskId ||
-        result.generation !== generation || result.deliveryType !== "pull-request" ||
-        (result.deliveryState !== "pushed" && result.deliveryState !== "complete") ||
-        push.version !== 1 || push.runId !== runId || push.generation !== generation ||
-        typeof push.pushedAt !== "string" || !Number.isFinite(Date.parse(push.pushedAt)) ||
-        !isGitDeliveryTarget(target) || target.host !== "github.com" ||
-        selection.version !== 1 || selection.repository !== target.repository ||
-        typeof selection.scmConnectorId !== "string" || !selection.scmConnectorId ||
-        !isDeepStrictEqual(push.target, target) ||
-        typeof selection.baseBranch !== "string" || typeof push.branch !== "string" ||
-        push.branch !== run.branch || push.branch !== result.branch ||
-        typeof push.commit !== "string" ||
-        (result.prUrl !== undefined && typeof result.prUrl !== "string") ||
-        (result.deliveryState === "complete" && (typeof result.prUrl !== "string" || run.prUrl !== result.prUrl)) ||
-        (run.prUrl !== undefined && run.prUrl !== result.prUrl)) {
-      fail("RESTORE_GITHUB_IDENTITY_UNCONFIRMED");
+  return withPreparedRestore(path, (db, _schemaVersion, snapshotSha256) =>
+    savedGitHubPush(db, snapshotSha256, runId).source);
+}
+
+function savedGitHubPush(db: DatabaseSync, snapshotSha256: string, runId: string) {
+  const read = (kind: string) => githubRestoreEntity(db, kind, runId);
+  const run = read("run"), result = read("run-result"), selection = read("run-delivery-selection");
+  const push = object(result.push), target = selection.target;
+  const generation = run.generation;
+  if (run.id !== runId || typeof run.taskId !== "string" || typeof generation !== "number" ||
+      !Number.isSafeInteger(generation) || generation < 1 ||
+      result.version !== 1 || result.runId !== runId || result.taskId !== run.taskId ||
+      result.generation !== generation || result.deliveryType !== "pull-request" ||
+      (result.deliveryState !== "pushed" && result.deliveryState !== "complete") ||
+      push.version !== 1 || push.runId !== runId || push.generation !== generation ||
+      typeof push.pushedAt !== "string" || !Number.isFinite(Date.parse(push.pushedAt)) ||
+      !isGitDeliveryTarget(target) || target.host !== "github.com" ||
+      selection.version !== 1 || selection.repository !== target.repository ||
+      typeof selection.scmConnectorId !== "string" || !selection.scmConnectorId ||
+      !isDeepStrictEqual(push.target, target) ||
+      typeof selection.baseBranch !== "string" || typeof push.branch !== "string" ||
+      push.branch !== run.branch || push.branch !== result.branch ||
+      typeof push.commit !== "string" ||
+      (result.prUrl !== undefined && typeof result.prUrl !== "string") ||
+      (result.deliveryState === "complete" && (typeof result.prUrl !== "string" || run.prUrl !== result.prUrl)) ||
+      (run.prUrl !== undefined && run.prUrl !== result.prUrl)) {
+    fail("RESTORE_GITHUB_IDENTITY_UNCONFIRMED");
+  }
+  const [owner, name] = target.repository.split("/") as [string, string];
+  const source = {
+    snapshotSha256, runId, generation,
+    identity: {
+      repository: { owner, name }, headBranch: push.branch, baseBranch: selection.baseBranch,
+      expectedHeadCommit: push.commit, idempotencyKey: `delivery:${runId}:${generation}`,
+      ...(typeof result.prUrl === "string" ? { expectedPullRequestUrl: result.prUrl } : {}),
+    },
+  };
+  return { source, run, result, selection, push };
+}
+
+function qualifiedRestoreGitHubReceipt(
+  pr: Record<string, unknown>, identity: ReturnType<typeof readRestoreGitHubIdentity>["identity"],
+) {
+  const { id, number, url, state, headCommit } = pr;
+  const invalid = () => fail("RESTORE_GITHUB_RECEIPT_INVALID");
+  if (typeof id !== "string" || !/^[1-9][0-9]{0,31}$/.test(id) ||
+      typeof number !== "number" || !Number.isSafeInteger(number) || number < 1 ||
+      typeof url !== "string" || url.length > 512 ||
+      (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED") ||
+      headCommit !== identity.expectedHeadCommit) invalid();
+  let parsed: URL;
+  try { parsed = new URL(String(url)); } catch { return invalid(); }
+  const { owner, name } = identity.repository;
+  if (parsed.origin !== "https://github.com" || parsed.href !== url || parsed.search || parsed.hash ||
+      parsed.username || parsed.password || parsed.pathname.toLowerCase() !== `/${owner}/${name}/pull/${number}`.toLowerCase() ||
+      (identity.expectedPullRequestUrl !== undefined && identity.expectedPullRequestUrl !== url)) invalid();
+  return { id: String(id), number: Number(number), url: String(url), state, headCommit: identity.expectedHeadCommit };
+}
+
+function githubReconciliation(db: DatabaseSync, snapshotSha256: string, runId: string) {
+  const saved = savedGitHubPush(db, snapshotSha256, runId);
+  const { run, result, selection, source, push } = saved;
+  const { identity } = source;
+  const receipt = githubRestoreEntity(db, GITHUB_RECONCILIATION_KIND, runId);
+  if (Object.keys(receipt).length > 0) {
+    const pullRequest = qualifiedRestoreGitHubReceipt(object(receipt.pullRequest), identity);
+    const { intentId, intentBinding, observedAt } = receipt;
+    const intent = typeof intentId === "string" && /^[a-f0-9]{64}$/.test(intentId)
+      ? githubRestoreEntity(db, "scm-pr-intent", intentId) : {};
+    if (receipt.version !== 1 || receipt.snapshotSha256 !== snapshotSha256 ||
+        receipt.runId !== runId || receipt.generation !== source.generation ||
+        typeof observedAt !== "string" || !Number.isFinite(Date.parse(observedAt)) ||
+        new Date(observedAt).toISOString() !== observedAt ||
+        typeof intentBinding !== "string" || !/^[a-f0-9]{64}$/.test(intentBinding) ||
+        intent.version !== 1 || intent.state !== "COMPLETE" || intent.binding !== intentBinding ||
+        intent.commit !== identity.expectedHeadCommit || !isDeepStrictEqual(intent.pullRequest, pullRequest)) {
+      fail("RESTORE_GITHUB_RECEIPT_INVALID");
     }
-    const [owner, name] = target.repository.split("/") as [string, string];
-    return {
-      snapshotSha256, runId, generation,
-      identity: {
-        repository: { owner, name }, headBranch: push.branch, baseBranch: selection.baseBranch,
-        expectedHeadCommit: push.commit, idempotencyKey: `delivery:${runId}:${generation}`,
-        ...(typeof result.prUrl === "string" ? { expectedPullRequestUrl: result.prUrl } : {}),
-      },
-    };
-  });
+    const evidence = db.prepare(`
+      SELECT kind, external_id AS externalId, json_extract(document_json,'$.url') AS url,
+        json_extract(document_json,'$.state') AS state,
+        json_extract(document_json,'$.metadata.headCommit') AS headCommit
+      FROM delivery_evidence
+      WHERE run_id=? AND task_id=? AND connector_instance_id=?
+        AND json_extract(document_json, '$.metadata.idempotencyKey')=?
+        AND json_extract(document_json, '$.metadata.generation')=?
+      ORDER BY kind LIMIT 4
+    `).all(runId, String(run.taskId), String(selection.scmConnectorId), identity.idempotencyKey, source.generation);
+    if (!isDeepStrictEqual(evidence.map(row => ({ ...row })), [
+      { kind: "ci", externalId: identity.expectedHeadCommit, url: null, state: "PENDING", headCommit: null },
+      { kind: "commit", externalId: identity.expectedHeadCommit, url: null, state: "READY", headCommit: null },
+      { kind: "pull-request", externalId: pullRequest.id, url: pullRequest.url, headCommit: identity.expectedHeadCommit,
+        state: pullRequest.state === "CLOSED" ? "FAILED" : pullRequest.state === "MERGED" ? "MERGED" : "READY" },
+    ])) fail("RESTORE_GITHUB_RECEIPT_INVALID");
+    return { existing: { version: 1 as const, snapshotSha256, runId, generation: source.generation,
+      pullRequest, observedAt } };
+  }
+  const task = db.prepare("SELECT revision, document_json FROM canonical_tasks WHERE id=?").get(String(run.taskId));
+  const taskState = githubRestoreDocument(task?.document_json);
+  const contract = githubRestoreEntity(db, "run-contract", runId), delivery = object(contract.delivery);
+  const verification = object(run.verification);
+  if (run.state !== "DELIVERING" || result.deliveryState !== "pushed" ||
+      typeof run.leaseId !== "string" || !run.leaseId ||
+      taskState.id !== run.taskId || taskState.currentRunId !== runId || taskState.state !== "VERIFYING" ||
+      verification.state !== "PASSED" || !isDeepStrictEqual(verification, result.verification) ||
+      !Array.isArray(contract.verification) || !isDeepStrictEqual(contract.verification, verification.commands) ||
+      contract.version !== 1 || typeof contract.goal !== "string" || !contract.goal ||
+      delivery.type !== "pull-request" ||
+      (delivery.scmConnectorId !== undefined && delivery.scmConnectorId !== selection.scmConnectorId) ||
+      typeof delivery.repository !== "string" || delivery.repository.toLowerCase() !== selection.repository ||
+      (delivery.baseBranch ?? "main") !== selection.baseBranch) {
+    fail("RESTORE_GITHUB_RECONCILIATION_UNCONFIRMED");
+  }
+  const config = db.prepare(`
+    SELECT revision, updated_at AS updatedAt,
+      CASE WHEN length(CAST(document_json AS BLOB))<=1048576 THEN document_json END AS document
+    FROM config_state WHERE singleton=1
+  `).get();
+  const { connectors } = githubRestoreDocument(config?.document);
+  const matches = Array.isArray(connectors) ? connectors.map(object).filter(item => item.id === selection.scmConnectorId) : [];
+  const connector = matches[0], apiBase = object(connector?.settings).apiBase;
+  const reviewedAt = typeof selection.reviewedAt === "string" ? Date.parse(selection.reviewedAt) : NaN;
+  if (typeof config?.updatedAt !== "string" || config.revision !== selection.configRevision ||
+      typeof result.createdAt !== "string" ||
+      !(Date.parse(config.updatedAt) <= reviewedAt && reviewedAt <= Date.parse(result.createdAt)) ||
+      typeof selection.contextFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(selection.contextFingerprint) ||
+      matches.length !== 1 || connector?.definitionId !== "scm.github" || connector.kind !== "scm" ||
+      connector.enabled !== true || (connector.settings !== undefined && connector.settings !== object(connector.settings)) ||
+      (apiBase !== undefined && apiBase !== "https://api.github.com")) {
+    fail("RESTORE_GITHUB_ENDPOINT_UNCONFIRMED");
+  }
+  if (db.prepare("SELECT 1 FROM delivery_evidence WHERE run_id=? LIMIT 1").get(runId)) {
+    fail("RESTORE_GITHUB_EVIDENCE_EXISTS");
+  }
+  return { source: { ...source, taskId: String(run.taskId), leaseId: run.leaseId, title: contract.goal,
+    connectorId: String(selection.scmConnectorId), taskRevision: task?.revision,
+    configRevision: config.revision, contextFingerprint: selection.contextFingerprint, pushedAt: push.pushedAt } };
+}
+
+export function readRestoreGitHubReconciliation(path: string, runId: string) {
+  return withPreparedRestore(path, (db, _schemaVersion, snapshotSha256) =>
+    githubReconciliation(db, snapshotSha256, runId));
 }
 export function readRestoreLinearComment(path: string, outboxId: string) {
   return withPreparedRestore(path, (db, _schemaVersion, snapshotSha256) =>
@@ -278,11 +396,11 @@ export function identifyRestoreReconciliationTarget(directory: string) {
   };
 }
 
-/** Records a matched remote comment while the caller holds the Controller instance lock. */
-export function recordRestoreLinearComment(
+/** Writes a prepared copy while the caller holds its Controller instance lock. */
+function writePreparedRestore<T>(
   directory: string, target: ReturnType<typeof identifyRestoreReconciliationTarget>,
-  expected: ReturnType<typeof readRestoreLinearComment>, commentId: string, observedAt: string,
-) {
+  write: (db: DatabaseSync, snapshotSha256: string) => T,
+): T {
   const assertTarget = () => {
     if (!isDeepStrictEqual(identifyRestoreReconciliationTarget(directory), target)) fail("RESTORE_REVIEW_SOURCE_CHANGED");
   };
@@ -293,22 +411,79 @@ export function recordRestoreLinearComment(
     assertTarget();
     db.exec("PRAGMA synchronous=FULL; BEGIN IMMEDIATE");
     const { snapshotSha256 } = preparedRestoreProvenance(db);
+    const writerProtocol = databaseWriterProtocol(db);
+    db.function("dispatcher_writer_protocol", { deterministic: true }, () => writerProtocol);
+    const result = write(db, snapshotSha256);
+    assertTarget();
+    db.exec("COMMIT");
+    return result;
+  } finally {
+    db.close();
+  }
+}
+
+export function recordRestoreLinearComment(
+  directory: string, target: ReturnType<typeof identifyRestoreReconciliationTarget>,
+  expected: ReturnType<typeof readRestoreLinearComment>, commentId: string, observedAt: string,
+) {
+  return writePreparedRestore(directory, target, (db, snapshotSha256) => {
     const actual = linearCommentIdentity(db, snapshotSha256, expected.outboxId);
     if (!isDeepStrictEqual(actual, expected)) fail("RESTORE_REVIEW_SOURCE_CHANGED");
     const { outboxId, connectorId, identity: { issueId } } = actual;
     const receipt = { version: 1 as const, snapshotSha256, outboxId, connectorId, issueId, commentId, observedAt };
-    const writerProtocol = databaseWriterProtocol(db);
-    db.function("dispatcher_writer_protocol", { deterministic: true }, () => writerProtocol);
     db.prepare("INSERT INTO entities(kind,id,document_json,updated_at) VALUES (?,?,?,?)")
       .run(RESTORED_LINEAR_RECEIPT_KIND, outboxId, JSON.stringify(receipt), observedAt);
     db.prepare("UPDATE outbox_events SET status='DELIVERED', delivered_at=?, error=NULL WHERE id=?")
       .run(observedAt, outboxId);
-    assertTarget();
-    db.exec("COMMIT");
     return receipt;
-  } finally {
-    db.close();
-  }
+  });
+}
+
+export function recordRestoreGitHubPullRequest(
+  directory: string, target: ReturnType<typeof identifyRestoreReconciliationTarget>,
+  expected: NonNullable<ReturnType<typeof readRestoreGitHubReconciliation>["source"]>,
+  intent: { id: string; binding: string },
+  pullRequest: { id: string; number?: number; url: string; headCommit?: string; state: "OPEN" | "CLOSED" | "MERGED" },
+  evidence: DeliveryEvidence[], observedAt: string,
+) {
+  return writePreparedRestore(directory, target, (db, snapshotSha256) => {
+    const { source } = githubReconciliation(db, snapshotSha256, expected.runId);
+    if (!source || !isDeepStrictEqual(source, expected)) fail("RESTORE_REVIEW_SOURCE_CHANGED");
+    const { runId, generation, identity } = source;
+    const qualified = qualifiedRestoreGitHubReceipt(pullRequest, identity);
+    const commit = identity.expectedHeadCommit;
+    const prior = db.prepare(`
+      SELECT CASE WHEN length(CAST(document_json AS BLOB))<=1048576 THEN document_json END AS document
+      FROM entities WHERE kind='scm-pr-intent' AND id=?
+    `).get(intent.id);
+    if (prior) {
+      const document = githubRestoreDocument(prior.document), pr = object(document.pullRequest);
+      if (document.version !== 1 || document.binding !== intent.binding || document.commit !== commit ||
+          (document.state !== "PENDING" && (document.state !== "COMPLETE" ||
+            pr.id !== pullRequest.id || pr.url !== pullRequest.url || pr.headCommit !== commit))) {
+        fail("RESTORE_GITHUB_INTENT_CONFLICT");
+      }
+    }
+    const receipt = { version: 1 as const, snapshotSha256, runId, generation, pullRequest: qualified, observedAt };
+    const durableIntent = { version: 1, binding: intent.binding, commit, state: "COMPLETE", pullRequest: qualified };
+    db.prepare(`
+      INSERT INTO entities(kind,id,document_json,updated_at) VALUES ('scm-pr-intent',?,?,?)
+      ON CONFLICT(kind,id) DO UPDATE SET document_json=excluded.document_json, updated_at=excluded.updated_at
+    `).run(intent.id, JSON.stringify(durableIntent), observedAt);
+    const saveEvidence = db.prepare(`
+      INSERT INTO delivery_evidence(id,task_id,run_id,connector_instance_id,kind,external_id,document_json,updated_at)
+      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
+    `);
+    for (const item of evidence) {
+      const { changes } = saveEvidence.run(item.id, item.taskId, item.runId, item.connectorInstanceId,
+        item.kind, item.externalId, JSON.stringify(item), item.updatedAt);
+      if (changes !== 1) fail("RESTORE_GITHUB_EVIDENCE_EXISTS");
+    }
+    db.prepare("INSERT INTO entities(kind,id,document_json,updated_at) VALUES (?,?,?,?)")
+      .run(GITHUB_RECONCILIATION_KIND, runId,
+        JSON.stringify({ ...receipt, intentId: intent.id, intentBinding: intent.binding }), observedAt);
+    return receipt;
+  });
 }
 export interface RecoveryInventory {
  version:1;schemaVersion:number;reconciliationRequired:boolean;unresolvedWorkspaceReferences:number;runIds:string[];

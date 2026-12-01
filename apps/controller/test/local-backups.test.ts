@@ -6,9 +6,11 @@ import {join} from "node:path";
 import {DatabaseSync} from "node:sqlite";
 import {fileURLToPath} from "node:url";
 import {afterEach,describe,expect,it} from "vitest";
+import {DeliveryService,FakeScmConnector,ConnectorError,pullRequestIntent} from "@dispatcher/integrations";
+import type {Run,VerificationEvidence} from "@dispatcher/domain";
 import {DispatcherDatabase,migrations,inspectDispatcherDatabase,acquireInstanceLock,databaseWriterProtocol} from "@dispatcher/persistence";
 import {createLocalDatabaseBackup,restoreLocalDatabase} from "../src/local-backups.js";
-import {observeRestoredGitHubPullRequest} from "../src/restore-github.js";
+import {observeRestoredGitHubPullRequest,reconcileRestoredGitHubPullRequest} from "../src/restore-github.js";
 import {observeRestoredLinearComment,reconcileRestoredLinearComment} from "../src/restore-linear.js";
 
 const roots:string[]=[];function root(){const value=mkdtempSync(join(tmpdir(),"dispatcher-local-backup-"));roots.push(value);return value;}
@@ -231,18 +233,38 @@ describe("restore review", () => {
     const db = new DispatcherDatabase(join(directory, "dispatcher.sqlite"));
     const target = { version: 1, host: "github.com", repository: "acme/repo", remoteFingerprint: "f".repeat(64) };
     const commit = "a".repeat(40);
+    const verification: VerificationEvidence = { state: "PASSED", commands: ["check"] };
+    const now = new Date().toISOString();
+    const request = {
+      taskId: "task-1", run: { id: "run-1", generation: 2, leaseId: "lease-1" },
+      repository: { owner: "acme", name: "repo" }, headBranch: "dispatch/run1", baseBranch: "main",
+      idempotencyKey: "delivery:run-1:2", title: "Deliver recovery fixture",
+      body: "Verified by Agent Dispatcher run run-1.", expectedHeadCommit: commit,
+    };
+    const intent = pullRequestIntent(request, "github");
     try {
+      db.writeConfigState(0, { schemaVersion: 1, updatedAt: now, document: {
+        connectors: [{ id: "github", definitionId: "scm.github", kind: "scm", enabled: true }],
+      } });
+      db.writeCanonicalTask("task-1", 0, { id: "task-1", state: "VERIFYING", currentRunId: "run-1" }, now);
+      db.saveEntity("scm-pr-intent", intent.id, { version: 1, binding: intent.binding, commit, state: "PENDING" });
+      db.saveDeliveryEvidence({ id: "foreign-pr", taskId: "another-task", runId: "another-run",
+        connectorInstanceId: "github", kind: "pull-request", externalId: "401", document: {}, updatedAt: now });
       for (const runId of ["run-1", "foreign-branch"]) {
         const branch = "dispatch/run1";
-        db.saveEntity("run", runId, { id: runId, taskId: "task-1", generation: 2, branch });
+        db.saveEntity("run", runId, { id: runId, taskId: "task-1", generation: 2, branch,
+          state: "DELIVERING", leaseId: "lease-1", verification });
+        db.saveEntity("run-contract", runId, { version: 1, goal: "Deliver recovery fixture", verification: ["check"],
+          delivery: { type: "pull-request", repository: target.repository, baseBranch: "main", scmConnectorId: "github" } });
         db.saveEntity("run-delivery-selection", runId, {
           version: 1, scmConnectorId: "github", repository: target.repository, baseBranch: "main", target,
+          configRevision: 1, reviewedAt: now, contextFingerprint: "5".repeat(64),
         });
         db.saveEntity("run-result", runId, {
           version: 1, runId, taskId: "task-1", generation: 2, deliveryType: "pull-request",
-          deliveryState: "pushed", branch,
+          deliveryState: "pushed", branch, verification, createdAt: now,
           push: { version: 1, runId, generation: 2, commit, target,
-            branch: runId === "run-1" ? branch : "dispatch/foreign", pushedAt: new Date(0).toISOString() },
+            branch: runId === "run-1" ? branch : "dispatch/foreign", pushedAt: now },
         });
       }
     } finally {
@@ -252,27 +274,32 @@ describe("restore review", () => {
     restoreLocalDatabase(bundle, restored, { execute: true, confirmed: true });
     const database = join(restored, "dispatcher.sqlite"), before = hash(database);
     const calls: string[] = [];
-    const observation = await observeRestoredGitHubPullRequest({
+    let missing = false;
+    const input = {
       targetDirectory: restored, runId: "run-1", credentialRef: "secret://github/recovery",
       resolveSecret: async () => "fixture-token",
-      fetch: async (input, init) => {
+      fetch: async (input: string | URL | Request, init?: RequestInit) => {
         calls.push(init?.method ?? "GET");
         const url = new URL(String(input));
         expect(url.origin + url.pathname).toBe("https://api.github.com/repos/acme/repo/pulls");
         expect(url.searchParams.get("head")).toBe("acme:dispatch/run1");
-        return new Response(JSON.stringify([{
+        return new Response(JSON.stringify(missing ? [] : [{
           id: 401, number: 17, state: "open", html_url: "https://github.com/acme/repo/pull/17",
           body: "<!-- dispatcher:delivery:run-1:2 -->",
           head: { sha: commit, ref: "dispatch/run1", repo: { full_name: "acme/repo" } },
           base: { ref: "main", repo: { full_name: "acme/repo" } },
         }]));
       },
-    });
+    };
+    const observation = await observeRestoredGitHubPullRequest(input);
     expect(observation).toMatchObject({
       snapshotSha256: archive.manifest.sha256, runId: "run-1", generation: 2, activation: "blocked",
       observation: { state: "matched", pullRequest: { number: 17, headCommit: commit } },
     });
     expect(JSON.stringify(observation)).not.toContain("fixture-token");
+    await expect(observeRestoredGitHubPullRequest({
+      ...input, fetch: async () => new Response("private malformed provider response"),
+    })).rejects.toThrow(/^RESTORE_GITHUB_RESPONSE_INVALID$/);
     await expect(observeRestoredGitHubPullRequest({
       targetDirectory: restored, runId: "foreign-branch", credentialRef: "secret://github/recovery",
       resolveSecret: async () => { throw Error("No credential access for an unbound run"); },
@@ -280,6 +307,72 @@ describe("restore review", () => {
     expect(calls).toEqual(["GET"]);
     expect(hash(database)).toBe(before);
     expect(existsSync(database + ".restore-pending")).toBe(true);
+    await expect(reconcileRestoredGitHubPullRequest({ ...input, confirmed: false }))
+      .rejects.toThrow("RESTORE_CONFIRMATION_REQUIRED");
+    missing = true;
+    expect(await reconcileRestoredGitHubPullRequest({ ...input, confirmed: true }))
+      .toMatchObject({ state: "unconfirmed", activation: "blocked" });
+    expect(hash(database)).toBe(before);
+    missing = false;
+    await expect(reconcileRestoredGitHubPullRequest({ ...input, confirmed: true }))
+      .rejects.toThrow("RESTORE_GITHUB_EVIDENCE_EXISTS");
+    expect(hash(database)).toBe(before);
+    const writer = new DatabaseSync(database);
+    try {
+      writer.function("dispatcher_writer_protocol", { deterministic: true }, () => databaseWriterProtocol(writer));
+      writer.prepare("DELETE FROM delivery_evidence WHERE id='foreign-pr'").run();
+    } finally {
+      writer.close();
+    }
+    const recorded = await reconcileRestoredGitHubPullRequest({ ...input, confirmed: true });
+    expect(recorded).toMatchObject({ state: "recorded", activation: "blocked",
+      receipt: { runId: "run-1", pullRequest: { id: "401", headCommit: commit } } });
+    const check = new DatabaseSync(database, { readOnly: true });
+    try {
+      const evidence = check.prepare("SELECT document_json FROM delivery_evidence WHERE run_id='run-1' ORDER BY kind").all()
+        .map(row => JSON.parse(String(row.document_json)));
+      expect(evidence).toMatchObject([
+        { kind: "ci", externalId: commit, state: "PENDING" },
+        { kind: "commit", externalId: commit, state: "READY" },
+        { kind: "pull-request", externalId: "401", state: "READY", metadata: {
+          idempotencyKey: "delivery:run-1:2", headCommit: commit, pullRequestNumber: 17,
+        } },
+      ]);
+      expect(check.prepare("SELECT json_extract(document_json, '$.state') AS state FROM entities WHERE kind='run' AND id='run-1'").get())
+        .toEqual({ state: "DELIVERING" });
+      const savedIntent = JSON.parse(String(check.prepare(
+        "SELECT document_json FROM entities WHERE kind='scm-pr-intent' AND id=?",
+      ).get(intent.id)?.document_json));
+      expect(savedIntent).toMatchObject({ state: "COMPLETE", binding: intent.binding, pullRequest: { id: "401" } });
+      const resume = new DispatcherDatabase(":memory:");
+      try {
+        resume.saveEntity("scm-pr-intent", intent.id, savedIntent);
+        for (const item of evidence) resume.saveDeliveryEvidence({ ...item, document: item });
+        const adapter = new FakeScmConnector({ id: "github", definitionId: "scm.github", kind: "scm",
+          displayName: "Fixture", enabled: true, health: "HEALTHY", revision: 1, updatedAt: now });
+        adapter.failure = new ConnectorError("CONFLICT", "Confirmed PR must not be sent again");
+        const run = JSON.parse(String(check.prepare(
+          "SELECT document_json FROM entities WHERE kind='run' AND id='run-1'",
+        ).get()?.document_json)) as Run;
+        expect(await new DeliveryService(resume).deliver(adapter, {
+          ...request, run, currentGeneration: run.generation, currentLeaseId: run.leaseId, verification,
+        })).toMatchObject({ duplicate: true });
+      } finally {
+        resume.close();
+      }
+    } finally {
+      check.close();
+    }
+    expect(await reconcileRestoredGitHubPullRequest({
+      ...input, confirmed: true, resolveSecret: async () => { throw Error("unexpected credential access"); },
+    })).toMatchObject({ state: "already-recorded", receipt: recorded.receipt });
+    expect(inspectDispatcherDatabase(database).reconciliationRequired).toBe(true);
+    const retry = spawnSync(process.execPath, ["--import", "tsx",
+      fileURLToPath(new URL("../src/cli.ts", import.meta.url)), "restore", "--reconcile",
+      "--target-data-dir", restored, "--github-run", "run-1",
+      "--credential-ref", "secret://github/recovery", "--confirm"], { timeout: 5000 });
+    expect(retry.status, retry.stderr.toString()).toBe(0);
+    expect(JSON.parse(retry.stdout.toString())).toMatchObject({ state: "already-recorded", receipt: recorded.receipt });
   });
 
   it("lists records to reconcile from the prepared copy without exposing notification text", async () => {

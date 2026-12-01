@@ -317,6 +317,18 @@ returns one pull request with the same identity and Dispatcher marker.
 An unconfirmed result leaves the operation unresolved. Startup remains
 blocked while the other external effects are reconciled.
 
+For a verified run awaiting delivery, use
+`restore --reconcile --target-data-dir <prepared-directory> --github-run <run-id> --credential-ref secret://github/recovery --confirm`
+to record an existing matching PR. This requires the frozen delivery contract
+and the same saved configuration revision used for its GitHub.com review.
+A later configuration revision leaves the match for manual review.
+A match settles the PR intent
+and saves the commit, PR, and pending CI evidence together, so the delivery
+worker can recognize the same PR on a later qualified resume. The run and
+task retain their saved state. The command keeps startup blocked. Repeat it
+to read the saved receipt. If there is conflicting or incomplete delivery
+evidence, the command leaves it for review.
+
 For a saved Linear comment notification, use
 `restore --review --target-data-dir <prepared-directory> --linear-outbox <outbox-id> --credential-ref secret://linear/recovery`.
 Use a configured Linear credential with read access to the original issue.

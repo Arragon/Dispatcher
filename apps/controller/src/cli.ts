@@ -23,7 +23,7 @@ import {acquireInstanceLock} from "@dispatcher/persistence";
 import {inspectLocalController} from "./doctor.js";
 import {createControllerLogDestination} from "./controller-logs.js";
 import {createLocalDatabaseBackup,restoreLocalDatabase,reviewLocalRestore} from "./local-backups.js";
-import {observeRestoredGitHubPullRequest} from "./restore-github.js";
+import {observeRestoredGitHubPullRequest,reconcileRestoredGitHubPullRequest} from "./restore-github.js";
 import {observeRestoredLinearComment,reconcileRestoredLinearComment} from "./restore-linear.js";
 import {assertControllerReleaseBinding,bindControllerRelease,SERVICE_RELEASE_ADMISSION_VERSION} from "./release-manifest.js";
 import {prepareServiceUpgrade} from "./service-upgrade.js";
@@ -210,20 +210,21 @@ async function main(): Promise<void> {
     const credentialRef = flag(args, "--credential-ref");
     const resolveSecret = (reference: string) => createDefaultSecretStore({ dataDirectory: dataDirectory(args) })
       .resolve(reference, { principal: "controller", purpose: "integration" });
+    const githubReview = args.includes("--github-run"), linearReview = args.includes("--linear-outbox");
     if (args.includes("--reconcile")) {
-      const outboxId = flag(args, "--linear-outbox");
-      if (!target || target.startsWith("--") || !outboxId || outboxId.startsWith("--") ||
+      const id = flag(args, githubReview ? "--github-run" : "--linear-outbox");
+      if (!target || target.startsWith("--") || githubReview === linearReview || !id || id.startsWith("--") ||
           !credentialRef || credentialRef.startsWith("--") ||
-          ["--review", "--github-run", "--bundle", "--execute"].some(incompatible => args.includes(incompatible))) {
-        throw Error("Use restore --reconcile --target-data-dir <prepared-directory> --linear-outbox <outbox-id> --credential-ref <secret-reference> --confirm");
+          ["--review", "--bundle", "--execute"].some(incompatible => args.includes(incompatible))) {
+        throw Error("Use restore --reconcile --target-data-dir <prepared-directory> with one of --github-run <run-id> or --linear-outbox <outbox-id>, --credential-ref <secret-reference>, and --confirm");
       }
-      const result = await reconcileRestoredLinearComment({
-        targetDirectory: target, outboxId, credentialRef, resolveSecret, confirmed: args.includes("--confirm"),
-      });
+      const options = { targetDirectory: target, credentialRef, resolveSecret, confirmed: args.includes("--confirm") };
+      const result = githubReview
+        ? await reconcileRestoredGitHubPullRequest({ ...options, runId: id })
+        : await reconcileRestoredLinearComment({ ...options, outboxId: id });
       console.log(JSON.stringify(result, null, 2));
       return;
     }
-    const githubReview = args.includes("--github-run"), linearReview = args.includes("--linear-outbox");
     const remote = githubReview || linearReview || args.includes("--credential-ref");
     if (remote && !args.includes("--review")) throw Error("External lookup requires restore --review");
     if (args.includes("--review")) {

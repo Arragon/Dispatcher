@@ -190,6 +190,13 @@ For a saved GitHub.com push, restore review can check the original repository,
 branches, commit, and Dispatcher marker through the SCM connector. It resolves
 the operator-selected credential only after the saved identity is established
 and issues a read request. Absent or ambiguous evidence leaves delivery unresolved.
+Explicit GitHub reconciliation also requires the original reviewed connector
+configuration and passed verification. It settles the matching PR intent
+and inserts standard delivery evidence in the same SQLite transaction.
+The SCM delivery service recognizes that evidence before issuing a PR request.
+The Controller's Git and Runner checks still apply on resume. CI remains
+pending until observed by the normal feedback path. Run, task and lease state
+continue to follow runtime authorization and restore activation rules.
 For Linear comment notifications, restore review binds an Outbox row to its
 saved issue and scans for the original content and Dispatcher marker. Explicit
 reconciliation holds the target instance lock, checks that the saved identity

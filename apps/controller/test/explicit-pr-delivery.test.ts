@@ -5,6 +5,8 @@ import {join} from "node:path";
 import {afterEach,expect,it,vi} from "vitest";
 import type {JsonValue} from "@dispatcher/persistence";
 import type {SecretStore} from "@dispatcher/config";
+import {createLocalDatabaseBackup,restoreLocalDatabase} from "../src/local-backups.js";
+import {reconcileRestoredGitHubPullRequest} from "../src/restore-github.js";
 import {ControllerService} from "../src/service.js";
 const closeAll:Array<()=>Promise<void>>=[];
 afterEach(async()=>{for(const close of closeAll.splice(0).reverse())await close();});
@@ -64,6 +66,25 @@ it("freezes legacy default SCM delivery before native start and uses owning Git 
  const f=await fixture({legacy:true}),receipt=await f.startLegacy();expect(f.service.database.getEntity("run-delivery-selection",receipt.runId)).toMatchObject({scmConnectorId:"chosen",repository:"acme/repo",target:{host:"github.com"}});
  expect(f.service.database.getTaskContract(receipt.taskId)).toMatchObject({delivery:{type:"pull-request",repository:"acme/repo"}});expect(f.service.database.getTaskContract(receipt.taskId)).not.toHaveProperty("delivery.scmConnectorId");const response=await f.advance(receipt.runId);expect(response.json()).toMatchObject({run:{state:"COMPLETE"},task:{state:"REVIEW"}});expect(f.service.database.getEntity("run-result",receipt.runId)).toMatchObject({deliveryState:"complete",commit:{created:true},push:{target:{repository:"acme/repo"}}});expect(f.posts).toHaveLength(1);expect(f.git("rev-parse","HEAD")).toBe(f.source);
 });
+
+it("records an existing legacy-default PR on an online backup after the original response is lost",async()=>{
+ const f=await fixture({legacy:true}),receipt=await f.startLegacy();
+ f.control.loseResponse=true;
+ expect((await f.advance(receipt.runId)).statusCode).toBeGreaterThanOrEqual(400);
+ const bundle=join(f.directory,"backup"),target=join(f.directory,"restored");
+ await createLocalDatabaseBackup(join(f.directory,"controller"),bundle,{online:true});
+ restoreLocalDatabase(bundle,target,{execute:true,confirmed:true});
+ const posts=f.posts.length;
+ const recovered=await reconcileRestoredGitHubPullRequest({
+  targetDirectory:target,runId:receipt.runId,credentialRef:"secret://github/chosen",confirmed:true,
+  resolveSecret:async()=>"fixture",fetch:f.service.options.integrationFetch!,
+ });
+ expect(recovered).toMatchObject({state:"recorded",activation:"blocked",receipt:{runId:receipt.runId,pullRequest:{number:1}}});
+ expect(f.posts).toHaveLength(posts);
+ expect(f.service.database.listDeliveryEvidence(receipt.taskId)).toEqual([]);
+ expect(f.service.database.getEntity("run-result",receipt.runId)).toMatchObject({deliveryState:"pushed"});
+});
+
 it("keeps a legacy reroute's frozen SCM and verification through an owned commit, push and PR",async()=>{
  const f=await fixture({legacy:true,reroute:true}),receipt=await f.startLegacy(),selection=f.service.database.getEntity("run-delivery-selection",receipt.runId),contract=f.service.database.getEntity("run-contract",receipt.runId),verification=f.service.database.getEntity("run-verification-config",receipt.runId);
  const changed=f.service.configuration.current().config;changed.repositories[0]!.verificationCommands[0]!.args=["-e","process.exit(42)"];f.service.configuration.applyPlan(f.service.configuration.buildPlan(changed,"fixture","cli").id,{confirmed:true});
