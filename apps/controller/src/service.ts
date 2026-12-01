@@ -932,6 +932,8 @@ export class ControllerService {
       for(const pending of this.nativeStartSettlements.values())pending.reject(new InteractionGuardError("NATIVE_RUNTIME_DRAIN_REQUIRED"));this.nativeStartSettlements.clear();
       this.accountQuotas.beginShutdown();
       const runtimeStopErrors:unknown[]=[];
+      const cliStops = Promise.allSettled([...this.agentAdapters.values()].filter(adapter => adapter instanceof CodexAdapter)
+        .map(adapter => adapter.stopOwnedCliTurns()));
       // Disconnect public native waiters before dependent publication/ingress drains.
       const nativeRuntimeStops=Promise.allSettled(this.allNativeRuntimes().map(async({profileId,backendId,runtime})=>({profileId,backendId,receipts:await this.disconnectNativeRuntime(profileId,runtime)})));
       this.usageReadClosed=true;
@@ -958,6 +960,7 @@ export class ControllerService {
         try{this.database.saveEntity("native-runtime-disconnect",profileId,json({profileId,backendId,receipts,observedAt:this.now().toISOString()}));}
         catch(error){runtimeStopErrors.push(error);}
       }
+      for (const result of await cliStops) if (result.status === "rejected") runtimeStopErrors.push(result.reason);
       await Promise.allSettled([...this.nativeObservationReads.values()]);
       await this.rhizaJobs.drain();
       await this.rhizaCancellations.drain();

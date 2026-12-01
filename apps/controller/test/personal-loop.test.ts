@@ -1,13 +1,13 @@
 import { createHmac } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync,readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync,readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AdapterContractError, readCodexQuota, type AgentAdapter, type CodexBackend, type CodexTurnResult, type CodexReadRequest } from "@dispatcher/adapters";
 import type { DispatcherConfig, SecretMetadata, SecretStore } from "@dispatcher/config";
 import type { Run, Task, TaskContract } from "@dispatcher/domain";
-import { DispatcherDatabase,InteractionStore,type JsonValue } from "@dispatcher/persistence";
+import { DispatcherDatabase,InteractionStore,ModelInvocationStore,type JsonValue } from "@dispatcher/persistence";
 import { ControllerService } from "../src/service.js";
 
 const OWNER = { authorization: "Bearer test-owner-token" };
@@ -1052,6 +1052,51 @@ describe("personal Slack–Linear loop", () => {
     expect(f.task().state).toBe("FAILED");
     expect(f.slack.some((message) => message.channel === "C1" && message.thread_ts === "100.1" && String(message.text).includes("FAILED") && String(message.text).includes("ENOENT"))).toBe(true);
     expect(f.control.prs).toBe(0);
+  });
+
+  it.runIf(process.platform !== "win32")("drains an owned Codex CLI turn before Controller shutdown and does not replay it", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "dispatcher-owned-codex-shutdown-"));
+    fixtures.push({ directory, services: [] });
+    const executable = join(directory, "fixture-codex");
+    const ready = join(directory, "ready");
+    const stopped = join(directory, "stopped");
+    const release = join(directory, "release");
+    writeFileSync(executable, `#!${process.execPath}
+const fs = require('node:fs');
+if (process.argv[2] !== 'exec') process.exit(0);
+process.on('SIGINT', () => { fs.writeFileSync(${JSON.stringify(stopped)}, 'interrupted'); process.exit(1); });
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'fixture-shutdown-thread' }));
+fs.appendFileSync(${JSON.stringify(ready)}, process.pid + '\\n');
+setInterval(() => { if (fs.existsSync(${JSON.stringify(release)})) process.exit(1); }, 25);
+`, { mode: 0o700 });
+    const f = await setup({ realCodex: true, executable });
+    try {
+      await f.send(f.service, "dispatch", "task dispatch INH-42");
+      await f.service.runBackgroundCycle();
+      const run = await f.approve();
+      expect(run.state).toBe("ACTIVE");
+      await vi.waitFor(() => expect(existsSync(ready)).toBe(true));
+
+      await f.service.stop();
+      expect(existsSync(stopped)).toBe(true);
+      const restarted = await f.make();
+      await restarted.runBackgroundCycle();
+      expect(f.run(restarted)).toMatchObject({ id: run.id, sessionId: run.sessionId, state: "RUNNER_UNAVAILABLE", recoveryReason: "NATIVE_OUTCOME_UNKNOWN", verification: { state: "PENDING" } });
+      expect(f.task(restarted).state).toBe("WAITING_USER");
+      expect(restarted.database.listEntities("run")).toHaveLength(1);
+      const invocations = new ModelInvocationStore(restarted.database);
+      const attempts = invocations.list(run.id);
+      expect(attempts).toHaveLength(1);
+      expect(invocations.completion(attempts[0]!.id)).toMatchObject({ producer: "owned-process-group", outcome: "cancelled", providerSessionId: "fixture-shutdown-thread" });
+      expect(readFileSync(ready, "utf8").trim().split("\n")).toHaveLength(1);
+    } finally {
+      writeFileSync(release, "done");
+      if (existsSync(ready)) await vi.waitFor(() => {
+        for (const pid of readFileSync(ready, "utf8").trim().split("\n").map(Number)) {
+          expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+        }
+      });
+    }
   });
 
   it("reports a real missing Codex executable as FAILED with a readable Slack cause", async () => {

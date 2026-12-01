@@ -253,8 +253,37 @@ export class CodexAdapter implements AgentAdapter {
   private pending = 0;
   private readonly sending = new Set<string>();
   private readonly cancelled=new Set<string>();
+  private cliShutdown?: Promise<void>;
 
   hasActiveOperations(): boolean { return this.pending > 0 || this.sending.size > 0 || this.backend.hasActiveOperations?.()===true || [...this.turns.values()].some((turn) => turn.status() === "running"); }
+
+  stopOwnedCliTurns(): Promise<void> {
+    if (this.supportsExecutionRef) return Promise.resolve();
+    return this.cliShutdown ??= this.drainOwnedCliTurns();
+  }
+
+  private async drainOwnedCliTurns(): Promise<void> {
+    const stops: Promise<void>[] = [];
+    for (const [sessionId, turn] of this.turns) {
+      if (!(turn instanceof SpawnedCodexTurn)) continue;
+      const wasRunning = turn.status() === "running";
+      stops.push((async () => {
+        // Existing stop uncertainty survives a later close of the CLI's own process.
+        await turn.cancel();
+        if (!wasRunning) return;
+        const session = this.require(sessionId);
+        const result = await turn.result();
+        assertSessionModelBinding(this.store.load(sessionId), session, result.providerSessionId);
+        this.recordOwnedCompletion(session, turn, result);
+      })());
+    }
+    const failures = (await Promise.allSettled(stops)).filter(result => result.status === "rejected");
+    if (failures.length) throw new AggregateError(failures.map(result => result.reason), "Owned Codex CLI shutdown could not be confirmed");
+  }
+
+  private assertCliAdmission(): void {
+    if (this.cliShutdown) throw new AdapterContractError("CODEX_CLI_SHUTTING_DOWN", "The Controller is stopping local Codex execution");
+  }
 
   constructor(
     readonly profile: CodexProfileConfig,
@@ -276,6 +305,7 @@ export class CodexAdapter implements AgentAdapter {
   }
   accountQuota(signal?:AbortSignal){return readCodexQuota({profile:this.profile,...(signal?{signal}:{}),...(this.catalogRequest?{request:this.catalogRequest}:{})});}
   async start(input: AdapterStartInput): Promise<AdapterSession> {
+    this.assertCliAdmission();
     this.pending++;
     let invoked=false;
     try{
@@ -341,6 +371,7 @@ export class CodexAdapter implements AgentAdapter {
 
   async send(sessionId: string, message: string, beforeSend?:()=>void): Promise<AdapterEvent> {
     if(this.supportsExecutionRef)throw new AdapterContractError("UNSUPPORTED_CAPABILITY","Native continuation requires the qualified command path");
+    this.assertCliAdmission();
     if (this.cancelled.has(sessionId)||this.require(sessionId).state === "CANCELLED") throw new AdapterContractError("SESSION_CANCELLED", "A cancelled Codex session cannot accept input");
     if(!this.turns.has(sessionId)&&["STARTING","RUNNING"].includes(this.require(sessionId).state))throw new AdapterContractError("SESSION_DETACHED","Inspect the original native process before continuing this session");
     if (this.sending.has(sessionId) || (this.require(sessionId).state === "RUNNING" && this.turns.get(sessionId)?.status() === "running")) throw new AdapterContractError("SESSION_BUSY", "Wait for the active Codex turn before sending another message");
@@ -348,6 +379,7 @@ export class CodexAdapter implements AgentAdapter {
     try {
     const expected=structuredClone(this.require(sessionId));
     const session = await this.finishCurrentTurn(sessionId);
+    this.assertCliAdmission();
     assertSessionModelBinding(this.store.load(sessionId),expected);
     freezeExecutionSelection(session.executionSelection,{profileId:this.profile.id,providerId:this.manifest.id,backendId:"codex-exec-json",selection:true,reasoning:true});
     if (this.cancelled.has(sessionId)||this.require(sessionId).state === "CANCELLED") throw new AdapterContractError("SESSION_CANCELLED", "A cancelled Codex session cannot accept input");
@@ -429,6 +461,8 @@ export class CodexAdapter implements AgentAdapter {
     const turn = this.turns.get(sessionId);
     if (!turn || session.state === "CANCELLED") return structuredClone(session);
     const result = await turn.result();
+    // Service shutdown interrupts the process while startup recovery retains the run.
+    if (this.cliShutdown) return structuredClone(this.require(sessionId));
     rememberTurnResult(this.usageResults,turn,result);
     assertSessionModelBinding(this.store.load(sessionId),session,result.providerSessionId);
     if (this.cancelled.has(sessionId)||this.require(sessionId).state === "CANCELLED") return structuredClone(this.require(sessionId));

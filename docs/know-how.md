@@ -327,6 +327,9 @@
   group. This gives Codex a chance to stop tool commands running in separate
   groups. Forced shutdown may leave those commands running and must retain an
   unconfirmed stop, even if the CLI process group is empty.
+- Controller shutdown must close compatible Codex CLI admission and drain the
+  turns it owns. A proven process stop is recorded against its original
+  invocation. The task follows the existing restart reconciliation flow.
 - ConfigPlan apply must preserve unchanged adapter instances for every provider: replacing
   them drops live process handles. Reject replacement/removal while startup,
   follow-up or cancellation is pending, and keep the typed runtime rejection

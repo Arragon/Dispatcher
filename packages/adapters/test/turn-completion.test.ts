@@ -35,6 +35,7 @@ it.runIf(process.platform!=="win32")("reports an unhandled Codex interrupt witho
  const tool=`require('node:fs').writeFileSync(${JSON.stringify(ready)},String(process.pid));setInterval(()=>{},1000);`;
  writeFileSync(script,`#!${process.execPath}\nconsole.log(JSON.stringify({type:'thread.started',thread_id:'unconfirmed-native'}));require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(tool)}],{detached:true,stdio:['ignore','inherit','inherit']}).unref();setInterval(()=>{},1000);\n`,{mode:0o700});
  const adapter=new CodexAdapter({id:"p",alias:"P",codexHome:root,executable:script},new CodexCliBackend(),store),session=await adapter.start({runId:"r",workspacePath:root,execution:{generation:1,attempt:1,leaseId:"lease"}});
+ let toolReleased=false;
  try{
   await vi.waitFor(()=>expect(existsSync(ready)).toBe(true));
   let watchdog:ReturnType<typeof setTimeout>|undefined;
@@ -45,8 +46,15 @@ it.runIf(process.platform!=="win32")("reports an unhandled Codex interrupt witho
   await expect(adapter.cancel(session.id)).rejects.toMatchObject({code:"CANCELLATION_UNCONFIRMED"});
   expect(proofs).toEqual([]);
   expect(store.load(session.id)?.state).toBe("RUNNING");
+  process.kill(Number(readFileSync(ready,"utf8")),"SIGKILL");
+  toolReleased=true;
+  await vi.waitFor(() => expect(adapter.hasActiveOperations()).toBe(false));
+  await expect(adapter.stopOwnedCliTurns()).rejects.toMatchObject({
+   errors: [expect.objectContaining({code:"CANCELLATION_UNCONFIRMED"})],
+  });
+  expect(proofs).toEqual([]);
  }finally{
-  if(existsSync(ready))try{process.kill(Number(readFileSync(ready,"utf8")),"SIGKILL");}catch{/* The fixture process may have already exited. */}
+  if(!toolReleased&&existsSync(ready))try{process.kill(Number(readFileSync(ready,"utf8")),"SIGKILL");}catch{/* The fixture process may have already exited. */}
   await adapter.cancel(session.id).catch(()=>undefined);rmSync(root,{recursive:true,force:true});
  }
 });
