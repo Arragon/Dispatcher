@@ -353,6 +353,11 @@ the post unresolved and holds repeated attempts across Controller restarts.
 Slack endpoint, use the post ID to locate its `dispatcher_message` metadata
 when comparing the record with the original conversation. Message text and
 credentials are excluded from the record.
+When a resource probe resumes a Run, the original Slack thread notification
+is queued with the recovery. A Slack limit delays the notification and its
+retry survives Controller restart. If the thread's connector changes, the
+notification is held for review. `restore --review` lists queued Run
+notifications by ID and status.
 
 To check an existing GitHub pull request for a saved run, add
 `--github-run <run-id> --credential-ref secret://github/recovery` to

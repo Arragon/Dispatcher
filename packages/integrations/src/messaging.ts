@@ -58,6 +58,7 @@ export interface OutboundMessage {
   threadId?: string;
   blocks?: Array<{ type: string; [key: string]: unknown }>;
   files?: Array<{ name: string; content: Uint8Array; mediaType: string }>;
+  assertCurrent?: () => void;
 }
 
 export interface ConversationBinding {
@@ -236,7 +237,7 @@ export class SlackMessagingConnector implements MessagingAdapter {
       ? await this.postTrackedMessage(journal, message, idempotencyKey)
       : this.outbound.get(idempotencyKey);
     if (!externalMessageId) {
-      const result = await this.slack("chat.postMessage", { channel: message.channel, text: message.text, ...(message.threadId ? { thread_ts: message.threadId } : {}), ...(message.blocks ? { blocks: message.blocks } : {}) });
+      const result = await this.slack("chat.postMessage", { channel: message.channel, text: message.text, ...(message.threadId ? { thread_ts: message.threadId } : {}), ...(message.blocks ? { blocks: message.blocks } : {}) }, message.assertCurrent);
       if (!result.ok) throw new ConnectorError(result.error === "ratelimited" ? "RATE_LIMITED" : "TEMPORARY", `Slack outbound failed: ${String(result.error ?? "unknown")}`, { retryable: true, operation: "write" });
       externalMessageId = String(result.ts ?? result.message?.ts ?? "");
       if (!externalMessageId) throw new ConnectorError("INVALID_EVENT", "Slack response did not include a message id", { retryable: true, operation: "write" });
@@ -260,6 +261,7 @@ export class SlackMessagingConnector implements MessagingAdapter {
 
   private async postTrackedMessage(journal: SlackPostJournal, message: OutboundMessage, key: string) {
     const now = () => (this.options.postClock?.() ?? this.now()).getTime();
+    const assertCurrent = message.assertCurrent;
     const apiBase = this.options.apiBase ?? "https://slack.com/api";
     const body = { channel: message.channel, text: message.text,
       ...(message.threadId ? { thread_ts: message.threadId } : {}), ...(message.blocks ? { blocks: message.blocks } : {}) };
@@ -281,7 +283,9 @@ export class SlackMessagingConnector implements MessagingAdapter {
     if (this.options.postContext?.() !== context) {
       throw new SlackPostUnconfirmed(identity.id, "Slack credentials or routing changed before posting. Review the original delivery.");
     }
-    const started = journal.begin(identity, now());
+    const startedAt = now();
+    assertCurrent?.();
+    const started = journal.begin(identity, startedAt);
     if ("messageId" in started) return started.messageId;
     const { attemptId } = started;
     let response: Response;
@@ -393,8 +397,9 @@ export class SlackMessagingConnector implements MessagingAdapter {
     return undefined;
   }
 
-  private async slack(method: string, body: Record<string, unknown>): Promise<SlackApiResponse> {
+  private async slack(method: string, body: Record<string, unknown>, assertCurrent?: () => void): Promise<SlackApiResponse> {
     const token = await this.options.resolveSecret(this.options.botTokenRef);
+    assertCurrent?.();
     const response = await this.fetcher(`${this.options.apiBase ?? "https://slack.com/api"}/${method}`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json; charset=utf-8" }, body: JSON.stringify(body) });
     if (response.status === 429) throw new ConnectorError("RATE_LIMITED", "Slack rate limit", { retryable: true, retryAfterMs: Number(response.headers.get("retry-after") ?? 1) * 1_000, operation: "write" });
     if (!response.ok) throw new ConnectorError(response.status === 401 || response.status === 403 ? "AUTH" : "TEMPORARY", `Slack API returned ${response.status}`, { retryable: response.status >= 500, operation: "write" });

@@ -106,6 +106,13 @@ export function readRestoreReview(path: string) {
         FROM entities WHERE kind='slack-post'
           AND COALESCE(json_extract(document_json,'$.state'),'UNKNOWN')<>'SENT' ORDER BY id
       `),
+      runNotifications: rows(`
+        SELECT substr(id,1,513) AS id, substr(json_extract(document_json,'$.runId'),1,513) AS runId,
+          substr(json_extract(document_json,'$.status'),1,513) AS status
+        FROM entities WHERE kind='delivery-feedback'
+          AND COALESCE(json_extract(document_json,'$.status'),'UNKNOWN') NOT IN ('SENT','OBSOLETE','DECLINED')
+        ORDER BY id
+      `),
       nativeBindings: rows(`
         SELECT substr(b.session_id, 1, 513) AS sessionId, substr(b.profile_id, 1, 513) AS profileId,
           substr(c.active_run_id, 1, 513) AS runId, c.epoch, c.state

@@ -530,6 +530,8 @@ describe("restore review", () => {
       db.saveEntity("scm-pr-intent", "pr-intent-1", { state: "PENDING" });
       db.saveEntity("slack-post", "post-1", { connectorId: "slack-local", state: "SENDING",
         privateText: "private-notification-text" });
+      db.saveEntity("delivery-feedback", "pending-feedback", { runId: "run-1", status: "PENDING",
+        body: "private-notification-text" });
       db.enqueueOutboxEvent({
         id: "notice-1", connectorInstanceId: "slack-local", idempotencyKey: "notice-key",
         eventType: "notice", payload: { text: "private-notification-text" },
@@ -556,6 +558,7 @@ describe("restore review", () => {
       runs: [{ id: "run-1", taskId: "task-1", generation: 2, state: "ACTIVE" }],
       outbox: [{ id: "notice-1", connectorInstanceId: "slack-local", status: "PENDING" }],
       slackPosts: [{ id: "post-1", connectorId: "slack-local", state: "SENDING" }],
+      runNotifications: [{ id: "pending-feedback", runId: "run-1", status: "PENDING" }],
       delivery: [{ kind: "scm-pr-intent", id: "pr-intent-1", state: "PENDING" }],
     });
     expect(hash(source)).toBe(before);

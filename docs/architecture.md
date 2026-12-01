@@ -1239,6 +1239,10 @@ after the await and atomically advance Run/task/conversation with the accepted
 receipt. Cancellation or a changed owner stops the stale continuation; a lost
 acknowledgement remains unconfirmed and blocks another resume/input. A cancelled,
 failed or mismatched native session cannot establish ACTIVE execution.
+Automatic resource recovery also commits its recovery fact and original Slack
+thread notification with that transaction. The feedback worker sends the saved
+notification independently, rechecking the current run and Slack route. A retry
+uses the same post identity and cannot start another native continuation.
 
 Cancellation revokes canonical authority before requesting physical stop. A
 missing local process handle cannot confirm termination: the Run remains

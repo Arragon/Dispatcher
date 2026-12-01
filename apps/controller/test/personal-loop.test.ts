@@ -833,6 +833,61 @@ describe("personal Slack–Linear loop", () => {
     expect(f.slack.filter(message => message.channel === "C1" && message.thread_ts === "100.1")).toEqual(originalThread);
   });
 
+  it("resumes once and retries only the queued resource recovery reply after a Slack limit and restart", async () => {
+    const f = await waitingFixture();
+    const run = f.run();
+    f.service.database.saveEntity("run", run.id, JSON.parse(JSON.stringify({ ...run, state: "RESOURCE_BLOCKED" })) as JsonValue);
+    const task = f.service.database.getCanonicalTask<Task>(f.taskId)!;
+    f.service.database.writeCanonicalTask(f.taskId, task.revision, { ...task.document, state: "WAITING_RESOURCE" });
+    const adapter = (f.service as unknown as { agentAdapters: Map<string, AgentAdapter> }).agentAdapters.get(run.profileId)!;
+    adapter.usage = async () => ({ state: "AVAILABLE", source: "probe", confidence: "high", checkedAt: f.control.now.toISOString() });
+    f.control.turn = "running";
+    f.control.slackFailures = 1;
+    const resumeEntered = Promise.withResolvers<void>();
+    const releaseResume = Promise.withResolvers<void>();
+    const resume = adapter.resume.bind(adapter);
+    adapter.resume = async (...args) => {
+      resumeEntered.resolve();
+      await releaseResume.promise;
+      return resume(...args);
+    };
+    const probe = f.service.app.inject({ headers: OWNER, method: "POST", url: `/api/resources/${run.profileId}/probe` });
+    const recoveryId = `resource-recovery:${run.id}:${run.generation}`;
+    try {
+      await Promise.race([resumeEntered.promise, probe]);
+      const duplicate = await f.service.app.inject({ headers: OWNER, method: "POST", url: `/api/resources/${run.profileId}/recover` });
+      expect(duplicate.statusCode, duplicate.body).toBe(200);
+      expect(duplicate.json()).toMatchObject({ recoveries: [{ runId: run.id, action: "DEDUPED" }] });
+      expect(f.service.database.getEntity("resource-recovery", recoveryId)).toBeUndefined();
+    } finally {
+      releaseResume.resolve();
+      await probe;
+    }
+    const result = await probe;
+    expect(result.statusCode, result.body).toBe(200);
+    expect(f.run()).toMatchObject({ state: "ACTIVE", sessionId: run.sessionId });
+    expect(f.starts).toHaveLength(2);
+    const noticeId = `${recoveryId}:thread`;
+    expect(f.service.database.getEntity("delivery-feedback", noticeId)).toMatchObject({ status: "PENDING" });
+    await f.service.runBackgroundCycle();
+    expect(f.service.database.getEntity("delivery-feedback", noticeId)).toMatchObject({ status: "PENDING", failures: 1 });
+    const recoveryReplies = () => f.slack.filter(message => String(message.text).startsWith("Resource recovered;"));
+    expect(recoveryReplies()).toHaveLength(0);
+
+    await f.service.stop();
+    f.control.now = new Date(f.control.now.getTime() + 60_000);
+    const restored = await f.make();
+    await restored.runBackgroundCycle();
+    await restored.runBackgroundCycle();
+    expect(f.starts).toHaveLength(2);
+    expect(recoveryReplies()).toEqual([expect.objectContaining({
+      channel: "C1", thread_ts: "100.1", text: expect.stringContaining(run.id),
+    })]);
+    expect(restored.database.getEntity("delivery-feedback", noticeId)).toMatchObject({ status: "SENT" });
+    expect(restored.database.getEntity("resource-recovery-notification", recoveryId))
+      .toMatchObject({ threadId: "100.1", externalMessageId: expect.any(String) });
+  });
+
   it("refuses to post through a Slack adapter retained from a replaced configuration", async () => {
     const f = await setup();
     const original = f.service.connectors.get("slack") as { reply: (input: { channel: string; text: string }, key: string) => Promise<unknown> };

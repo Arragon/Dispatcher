@@ -106,6 +106,21 @@ describe("Slack MessagingAdapter v1", () => {
     } finally { db.close(); }
   });
 
+  it("rechecks the caller's authority after loading credentials and before recording or sending", async () => {
+    const db = new DispatcherDatabase(":memory:");
+    try {
+      let current = true;
+      const fetcher = vi.fn();
+      const adapter = connector(fetcher, { postJournal: new SlackPostJournal(db),
+        resolveSecret: async () => { current = false; return "fixture"; } });
+      await expect(adapter.reply({ channel: "C1", text: "Recovery update", assertCurrent: () => {
+        if (!current) throw Error("Run authority changed");
+      } }, "stale-recovery")).rejects.toThrow("Run authority changed");
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(db.listEntities("slack-post")).toEqual([]);
+    } finally { db.close(); }
+  });
+
   it("uploads declared files once in the original thread", async () => {
     const fetcher = vi.fn(async (input: string | URL | Request) => new Response(JSON.stringify(String(input).endsWith("/files.upload") ? { ok: true, file: { id: "F1" } } : { ok: true, ts: "123.456" }), { status: 200 }));
     const adapter = connector(fetcher);

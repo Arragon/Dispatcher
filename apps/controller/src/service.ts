@@ -277,6 +277,13 @@ interface DeliveryFeedback {
   status: "PENDING" | "SENT" | "OBSOLETE" | "DECLINED" | "NEEDS_REVIEW";
   failures: number;
   nextAttemptAt: string;
+  resourceRecovery?: {
+    recoveryId: string;
+    taskId: string;
+    sessionId: string;
+    bindingId: string;
+    routeFingerprint: string;
+  };
 }
 
 const CREDENTIAL_PATTERN = /(?:sk-|xox[baprs]-|gh[op]_)[a-z0-9_-]{8,}/i;
@@ -2157,30 +2164,46 @@ export class ControllerService {
         continue;
       }
       try {
-        await this.resumeCanonicalRun(run, { actorId: "resource-monitor", commandId: decision.idempotencyKey, recoveryReason: decision.reason });
+        await this.resumeCanonicalRun(run, {
+          actorId: "resource-monitor", commandId: decision.idempotencyKey,
+          resourceRecovery: { decision, assessment },
+        });
       } catch (error) {
-        const reason = `Same-session resume failed: ${error instanceof Error ? error.message : "unknown error"}; controlled reroute requires operator approval`;
-        this.database.saveEntity("resource-recovery", decision.idempotencyKey, json({ runId: run.id, profileId, action: "REROUTE_REQUIRED", reason, revokeLeaseId: run.leaseId, recordedAt: new Date().toISOString() }));
-        outcomes.push({ runId: run.id, action: "REROUTE_REQUIRED", reason });
-        continue;
+        if (error instanceof InputReceiptError && error.code === "INPUT_PENDING") {
+          outcomes.push({ runId: run.id, action: "DEDUPED", reason: "The original session already has a continuation in progress" });
+          continue;
+        }
+        const committed = this.database.getEntity("resource-recovery", decision.idempotencyKey) as
+          { runId?: string; action?: string } | undefined;
+        if (committed?.action !== "RESUME" || committed.runId !== run.id) {
+          const reason = `Same-session resume failed: ${error instanceof Error ? error.message : "unknown error"}; controlled reroute requires operator approval`;
+          this.database.saveEntity("resource-recovery", decision.idempotencyKey, json({ runId: run.id, profileId, action: "REROUTE_REQUIRED", reason, revokeLeaseId: run.leaseId, recordedAt: new Date().toISOString() }));
+          outcomes.push({ runId: run.id, action: "REROUTE_REQUIRED", reason });
+          continue;
+        }
+        this.app.log.warn({ error: redactValue(error), runId: run.id }, "Run resumed; post-resume step needs review");
       }
-      this.database.saveEntity("resource-recovery", decision.idempotencyKey, json({ ...decision, runId: run.id, profileId, assessment, recoveredAt: run.lastActivityAt }));
-      this.attentionNotifications.recover(run.taskId);
-      await this.notifyResourceRecovery(run, decision.idempotencyKey);
       await this.drainProjections();
-      this.fleetEvents.publish("run.changed", run.id, { id: run.id, state: run.state, recoveryReason: run.recoveryReason });
       outcomes.push({ runId: run.id, action: decision.action, reason: decision.reason });
     }
     return outcomes;
   }
 
-  private async resumeCanonicalRun(run: Run, context: { actorId: string; commandId: string; recoveryReason?: string }): Promise<Run> {
+  private async resumeCanonicalRun(run: Run, context: {
+    actorId: string;
+    commandId: string;
+    resourceRecovery?: {
+      decision: Extract<ReturnType<typeof decideResourceRecovery>, { action: "RESUME" }>;
+      assessment: ResourceAssessment;
+    };
+  }): Promise<Run> {
     if(this.pendingConsoleInputs.has(run.sessionId))throw new InputReceiptError("INPUT_PENDING","Native input is already pending");
     const fence=this.nativeInteractions.fenceFor(run,context.commandId);
     return this.nativeInteractions.withMutationLane(run.sessionId,async()=>{
     const adapter = this.agentAdapters.get(run.profileId);
     if (!adapter) throw new AdapterContractError("PROFILE_NOT_FOUND", "The original profile is unavailable");
     const state = run.state, taskRecord = this.database.getCanonicalTask<JsonValue>(run.taskId), binding = this.runConversation(run);
+    const recoveryRoute = context.resourceRecovery && binding ? this.slackRouteFingerprint(binding.connectorInstanceId) : undefined;
     const authority = { runId: run.id, generation: run.generation, leaseId: run.leaseId, lastActivityAt: run.lastActivityAt };
     const input: RunInputIdentity = { inputId: `resume-${contentHash(context.commandId)}`, actorId: context.actorId, runId: run.id, profileId: run.profileId, sessionId: run.sessionId, generation: run.generation, authorityHash: contentHash(authority), payloadHash: contentHash({ operation: "resume", authority, taskRevision: taskRecord?.revision }) };
     let reserved = false, sent = false;
@@ -2222,16 +2245,34 @@ export class ControllerService {
         assertAuthority();
         assertRunTransition(state, "ACTIVE"); run.state = "ACTIVE"; run.lastActivityAt = this.now().toISOString();
         delete run.resourceBlockReason; delete run.recoveryState; delete run.recoveryReason;
-        if (context.recoveryReason) run.recoveryReason = context.recoveryReason;
+        if (context.resourceRecovery) run.recoveryReason = context.resourceRecovery.decision.reason;
         this.saveAdvancedRun(run, state);
         if (binding?.state === "WAITING_USER") this.conversations.resume(binding.id, { expectedRevision: binding.revision, generation: run.generation });
         const task = this.database.getCanonicalTask<JsonValue>(run.taskId)!;
         if (["WAITING_USER", "WAITING_RESOURCE"].includes((task.document as unknown as Task).state)) this.tasks.execute({ id: context.commandId, taskId: run.taskId, baseRevision: task.revision, actor: context.actorId, command: { type: "task.transition", state: "RUNNING" } });
         this.runInputs.finish(input, "ACCEPTED");
+        if (context.resourceRecovery) {
+          const { decision, assessment } = context.resourceRecovery;
+          this.database.saveEntity("resource-recovery", decision.idempotencyKey, json({
+            ...decision, runId: run.id, profileId: run.profileId, assessment, recoveredAt: run.lastActivityAt,
+          }));
+          if (binding && recoveryRoute) {
+            const id = `${decision.idempotencyKey}:thread`;
+            this.database.createEntityIfAbsent("delivery-feedback", id, json({
+              version: 1, id, runId: run.id, generation: run.generation,
+              body: `Resource recovered; resumed the original session for run ${run.id}.`,
+              severity: "info", status: "PENDING", failures: 0, nextAttemptAt: run.lastActivityAt,
+              resourceRecovery: { recoveryId: decision.idempotencyKey, taskId: run.taskId, sessionId: run.sessionId,
+                bindingId: binding.id, routeFingerprint: recoveryRoute },
+            } satisfies DeliveryFeedback));
+          }
+        }
       });
       this.nativeInteractions.acknowledgeSettledMutationOutcome(run.sessionId);
       this.attentionNotifications.recover(run.taskId);
-      this.fleetEvents.publish("run.changed", run.id, { id: run.id, state: run.state, lastActivityAt: run.lastActivityAt });
+      this.fleetEvents.publish("run.changed", run.id, { id: run.id, state: run.state, lastActivityAt: run.lastActivityAt,
+        ...(context.resourceRecovery ? { recoveryReason: context.resourceRecovery.decision.reason } : {}),
+      });
       return run;
     } catch (error) {
       if(error instanceof AdapterAdmissionError)sent=false;
@@ -2377,17 +2418,30 @@ export class ControllerService {
     });
   }
 
-  private async notifyResourceRecovery(run: Run, idempotencyKey: string): Promise<void> {
-    const existing = this.database.getEntity<JsonValue>("resource-recovery-notification", idempotencyKey);
-    if (existing) return;
-    const binding = this.database.listEntities<JsonValue>("messaging-conversation")
-      .map((value) => value as unknown as ConversationBinding)
-      .find((candidate) => candidate.runId === run.id && candidate.generation === run.generation);
-    const connector = binding ? this.connectors.get<MessagingAdapter>(binding.connectorInstanceId) : undefined;
-    if (binding && connector?.reply) {
-      const sent = await connector.reply({ channel: binding.conversationId, threadId: binding.threadId, text: `Resource recovered; resumed the original session for run ${run.id}.` }, `${idempotencyKey}:thread`);
-      this.database.saveEntity("resource-recovery-notification", idempotencyKey, json({ idempotencyKey, externalMessageId: sent.externalMessageId, threadId: binding.threadId, sentAt: new Date().toISOString() }));
-    }
+  private async sendResourceRecoveryFeedback(run: Run, feedback: DeliveryFeedback, recovery: NonNullable<DeliveryFeedback["resourceRecovery"]>) {
+    const currentRoute = () => {
+      const current = this.database.getEntity("run", run.id) as unknown as Run | undefined;
+      const task = this.database.getCanonicalTask<JsonValue>(recovery.taskId)?.document as unknown as Task | undefined;
+      const fact = this.database.getEntity("resource-recovery", recovery.recoveryId) as { runId?: string; action?: string } | undefined;
+      if (!current || current.generation !== feedback.generation || current.taskId !== recovery.taskId ||
+          current.sessionId !== recovery.sessionId || task?.currentRunId !== run.id ||
+          fact?.runId !== run.id || fact.action !== "RESUME") {
+        throw new ConnectorError("CONFLICT", "Resource recovery no longer belongs to the current run", { retryable: false, operation: "write" });
+      }
+      const binding = this.runConversation(current);
+      const connector = binding ? this.connectors.get(binding.connectorInstanceId) : undefined;
+      if (!binding || binding.id !== recovery.bindingId || !(connector instanceof SlackMessagingConnector) ||
+          this.slackRouteFingerprint(binding.connectorInstanceId) !== recovery.routeFingerprint) {
+        throw new SlackPostUnconfirmed(undefined, "Slack resource recovery route changed. Review the original thread.");
+      }
+      return { binding, connector };
+    };
+    const { binding, connector } = currentRoute();
+    const sent = await connector.reply({
+      channel: binding.conversationId, threadId: binding.threadId, text: feedback.body,
+      assertCurrent: () => { currentRoute(); },
+    }, feedback.id);
+    return { ...sent, threadId: binding.threadId };
   }
 
   private snapshotRefusal(code:string):never {throw new InteractionGuardError(code);}
@@ -4660,16 +4714,20 @@ export class ControllerService {
       .filter((feedback) => feedback.status === "PENDING" && Date.parse(feedback.nextAttemptAt) <= now.getTime()).slice(0, 10);
     for (const feedback of due) {
       const run = this.database.getEntity<JsonValue>("run", feedback.runId) as unknown as Run | undefined;
+      let recovered: { externalMessageId: string; threadId: string } | undefined;
       try {
         if (!run || run.generation !== feedback.generation) throw new ConnectorError("CONFLICT", "Stale delivery notification", { retryable: false });
-        this.assertCurrentDeliveryRun(run);
-        const binding = this.runConversation(run);
-        const connector = binding ? this.connectors.get<MessagingAdapter>(binding.connectorInstanceId)
-          : this.connectors.list("messaging").find((entry) => this.messagingChannels.has(entry.instance.id)) as MessagingAdapter | undefined;
-        if (!connector) continue;
-        const channel = binding?.conversationId ?? this.messagingChannels.get(connector.instance.id)!;
-        if (binding && connector.reply) await connector.reply({ channel, threadId: binding.threadId, text: feedback.body }, feedback.id);
-        else await connector.send({ channel, subject: "Delivery status", body: feedback.body, severity: feedback.severity, canonicalEntityId: run.taskId }, feedback.id);
+        if (feedback.resourceRecovery) recovered = await this.sendResourceRecoveryFeedback(run, feedback, feedback.resourceRecovery);
+        else {
+          this.assertCurrentDeliveryRun(run);
+          const binding = this.runConversation(run);
+          const connector = binding ? this.connectors.get<MessagingAdapter>(binding.connectorInstanceId)
+            : this.connectors.list("messaging").find((entry) => this.messagingChannels.has(entry.instance.id)) as MessagingAdapter | undefined;
+          if (!connector) continue;
+          const channel = binding?.conversationId ?? this.messagingChannels.get(connector.instance.id)!;
+          if (binding && connector.reply) await connector.reply({ channel, threadId: binding.threadId, text: feedback.body }, feedback.id);
+          else await connector.send({ channel, subject: "Delivery status", body: feedback.body, severity: feedback.severity, canonicalEntityId: run.taskId }, feedback.id);
+        }
         feedback.status = "SENT";
       } catch (error) {
         if (error instanceof ConnectorError && error.code === "CONFLICT") feedback.status = "OBSOLETE";
@@ -4684,7 +4742,14 @@ export class ControllerService {
           this.app.log.warn({ error: redactValue(error), runId: feedback.runId }, "delivery notification will retry");
         }
       }
-      this.database.saveEntity("delivery-feedback", feedback.id, json(feedback));
+      this.database.transaction(() => {
+        this.database.saveEntity("delivery-feedback", feedback.id, json(feedback));
+        if (recovered && feedback.resourceRecovery) {
+          const idempotencyKey = feedback.resourceRecovery.recoveryId;
+          this.database.saveEntity("resource-recovery-notification", idempotencyKey,
+            json({ idempotencyKey, ...recovered, sentAt: this.now().toISOString() }));
+        }
+      });
     }
   }
 
