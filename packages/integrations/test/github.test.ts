@@ -1,6 +1,53 @@
 import { describe, expect, it } from "vitest";
 import { GitHubScmConnector } from "../src/github.js";
 
+it("observes only the PR matching the restored delivery identity using GET", async () => {
+  const commit = "a".repeat(40);
+  const identity = {
+    repository: { owner: "acme", name: "repo" }, headBranch: "dispatch/run1",
+    baseBranch: "main", expectedHeadCommit: commit, idempotencyKey: "delivery:run1:2",
+  };
+  const matching = {
+    id: 401, number: 17, state: "open", html_url: "https://github.com/acme/repo/pull/17",
+    body: "<!-- dispatcher:delivery:run1:2 -->",
+    head: { sha: commit, ref: identity.headBranch, repo: { full_name: "Acme/Repo" } },
+    base: { ref: identity.baseBranch, repo: { full_name: "Acme/Repo" } },
+  };
+  const unrelated = { ...matching, body: "<!-- dispatcher:delivery:other:2 -->" };
+  const drifted = { ...matching, head: { ...matching.head, sha: "b".repeat(40) } };
+  const batches = [[unrelated, matching], [drifted], [], [matching, matching], [drifted, matching], [matching]];
+  const methods: string[] = [];
+  const adapter = new GitHubScmConnector({
+    instance: { id: "github", definitionId: "scm.github", kind: "scm", displayName: "GitHub",
+      enabled: true, health: "HEALTHY", revision: 1, updatedAt: new Date(0).toISOString() },
+    credentialRef: "secret://github/token", resolveSecret: async () => "fixture-token",
+    transport: {
+      ensureBranch: async () => { throw Error("Observation cannot create a branch"); },
+      push: async () => { throw Error("Observation cannot push"); },
+    },
+    fetch: async (input, init) => {
+      const url = new URL(String(input));
+      expect(url.pathname).toBe("/repos/acme/repo/pulls");
+      expect(Object.fromEntries(url.searchParams)).toMatchObject({
+        state: "all", head: "acme:dispatch/run1", base: "main",
+      });
+      methods.push(init?.method ?? "GET");
+      return new Response(JSON.stringify(batches.shift()));
+    },
+  });
+  expect(await adapter.observePullRequest(identity)).toEqual({
+    state: "matched", pullRequest: { id: "401", number: 17, state: "OPEN",
+      url: "https://github.com/acme/repo/pull/17", headCommit: commit },
+  });
+  for (let i = 0; i < 4; i++) {
+    expect(await adapter.observePullRequest(identity)).toEqual({ state: "unconfirmed" });
+  }
+  expect(await adapter.observePullRequest({
+    ...identity, expectedPullRequestUrl: "https://github.com/acme/repo/pull/12",
+  })).toEqual({ state: "unconfirmed" });
+  expect(methods).toEqual(Array(6).fill("GET"));
+});
+
 function connector(status: Record<string, unknown>, pages: Array<Record<string, unknown>>) {
   const paths: string[] = [];
   const adapter = new GitHubScmConnector({

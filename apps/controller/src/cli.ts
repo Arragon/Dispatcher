@@ -23,6 +23,7 @@ import {acquireInstanceLock} from "@dispatcher/persistence";
 import {inspectLocalController} from "./doctor.js";
 import {createControllerLogDestination} from "./controller-logs.js";
 import {createLocalDatabaseBackup,restoreLocalDatabase,reviewLocalRestore} from "./local-backups.js";
+import {observeRestoredGitHubPullRequest} from "./restore-github.js";
 import {assertControllerReleaseBinding,bindControllerRelease,SERVICE_RELEASE_ADMISSION_VERSION} from "./release-manifest.js";
 import {prepareServiceUpgrade} from "./service-upgrade.js";
 import {switchServiceUpgrade,rollbackServiceUpgrade,reconcileServiceUpgrade} from "./service-switch.js";
@@ -204,12 +205,27 @@ async function main(): Promise<void> {
     }
   }
   else if(command==="restore"){
+    const githubReview = args.includes("--github-run") || args.includes("--credential-ref");
+    if (githubReview && !args.includes("--review")) throw Error("GitHub lookup requires restore --review");
     if (args.includes("--review")) {
       const target = flag(args, "--target-data-dir");
       if (!target || target.startsWith("--") || ["--bundle", "--execute", "--confirm"].some(flag => args.includes(flag))) {
         throw Error("Use restore --review --target-data-dir <prepared-directory>");
       }
-      console.log(JSON.stringify(reviewLocalRestore(target), null, 2));
+      if (githubReview) {
+        const runId = flag(args, "--github-run"), credentialRef = flag(args, "--credential-ref");
+        if (!runId || runId.startsWith("--") || !credentialRef || credentialRef.startsWith("--")) {
+          throw Error("Use restore --review --target-data-dir <directory> --github-run <run-id> --credential-ref <secret://github/name>");
+        }
+        const result = await observeRestoredGitHubPullRequest({
+          targetDirectory: target, runId, credentialRef,
+          resolveSecret: reference => createDefaultSecretStore({ dataDirectory: dataDirectory(args) })
+            .resolve(reference, { principal: "controller", purpose: "integration" }),
+        });
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        console.log(JSON.stringify(reviewLocalRestore(target), null, 2));
+      }
       return;
     }
     const bundle=flag(args,"--bundle"),target=flag(args,"--target-data-dir");if(!bundle||!target)throw Error("Use restore --bundle <directory> --target-data-dir <new-directory> [--execute --confirm]");

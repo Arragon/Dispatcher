@@ -8,6 +8,7 @@ import {fileURLToPath} from "node:url";
 import {afterEach,describe,expect,it} from "vitest";
 import {DispatcherDatabase,migrations,inspectDispatcherDatabase,acquireInstanceLock} from "@dispatcher/persistence";
 import {createLocalDatabaseBackup,restoreLocalDatabase} from "../src/local-backups.js";
+import {observeRestoredGitHubPullRequest} from "../src/restore-github.js";
 
 const roots:string[]=[];function root(){const value=mkdtempSync(join(tmpdir(),"dispatcher-local-backup-"));roots.push(value);return value;}
 afterEach(()=>{for(const path of roots.splice(0))rmSync(path,{recursive:true,force:true});});
@@ -47,6 +48,62 @@ describe("offline database backup and restore preparation",()=>{
 });
 
 describe("restore review", () => {
+  it("checks the frozen pushed identity on GitHub without starting a restored Controller", async () => {
+    const directory = root(), bundle = join(root(), "bundle"), restored = join(root(), "restored");
+    const db = new DispatcherDatabase(join(directory, "dispatcher.sqlite"));
+    const target = { version: 1, host: "github.com", repository: "acme/repo", remoteFingerprint: "f".repeat(64) };
+    const commit = "a".repeat(40);
+    try {
+      for (const runId of ["run-1", "foreign-branch"]) {
+        const branch = "dispatch/run1";
+        db.saveEntity("run", runId, { id: runId, taskId: "task-1", generation: 2, branch });
+        db.saveEntity("run-delivery-selection", runId, {
+          version: 1, scmConnectorId: "github", repository: target.repository, baseBranch: "main", target,
+        });
+        db.saveEntity("run-result", runId, {
+          version: 1, runId, taskId: "task-1", generation: 2, deliveryType: "pull-request",
+          deliveryState: "pushed", branch,
+          push: { version: 1, runId, generation: 2, commit, target,
+            branch: runId === "run-1" ? branch : "dispatch/foreign", pushedAt: new Date(0).toISOString() },
+        });
+      }
+    } finally {
+      db.close();
+    }
+    const archive = await createLocalDatabaseBackup(directory, bundle);
+    restoreLocalDatabase(bundle, restored, { execute: true, confirmed: true });
+    const database = join(restored, "dispatcher.sqlite"), before = hash(database);
+    const calls: string[] = [];
+    const observation = await observeRestoredGitHubPullRequest({
+      targetDirectory: restored, runId: "run-1", credentialRef: "secret://github/recovery",
+      resolveSecret: async () => "fixture-token",
+      fetch: async (input, init) => {
+        calls.push(init?.method ?? "GET");
+        const url = new URL(String(input));
+        expect(url.origin + url.pathname).toBe("https://api.github.com/repos/acme/repo/pulls");
+        expect(url.searchParams.get("head")).toBe("acme:dispatch/run1");
+        return new Response(JSON.stringify([{
+          id: 401, number: 17, state: "open", html_url: "https://github.com/acme/repo/pull/17",
+          body: "<!-- dispatcher:delivery:run-1:2 -->",
+          head: { sha: commit, ref: "dispatch/run1", repo: { full_name: "acme/repo" } },
+          base: { ref: "main", repo: { full_name: "acme/repo" } },
+        }]));
+      },
+    });
+    expect(observation).toMatchObject({
+      snapshotSha256: archive.manifest.sha256, runId: "run-1", generation: 2, activation: "blocked",
+      observation: { state: "matched", pullRequest: { number: 17, headCommit: commit } },
+    });
+    expect(JSON.stringify(observation)).not.toContain("fixture-token");
+    await expect(observeRestoredGitHubPullRequest({
+      targetDirectory: restored, runId: "foreign-branch", credentialRef: "secret://github/recovery",
+      resolveSecret: async () => { throw Error("No credential access for an unbound run"); },
+    })).rejects.toThrow("RESTORE_GITHUB_IDENTITY_UNCONFIRMED");
+    expect(calls).toEqual(["GET"]);
+    expect(hash(database)).toBe(before);
+    expect(existsSync(database + ".restore-pending")).toBe(true);
+  });
+
   it("lists records to reconcile from the prepared copy without exposing notification text", async () => {
     const directory = root();
     const db = new DispatcherDatabase(join(directory, "dispatcher.sqlite"));

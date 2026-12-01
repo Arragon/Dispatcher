@@ -307,6 +307,16 @@ It prints no notification bodies or configuration. The command stops with
 `RESTORE_REVIEW_LIMIT` if a category exceeds 1,000 records or a projected
 field exceeds the review limit. Use the archived data for further analysis.
 
+To check an existing GitHub pull request for a saved run, add
+`--github-run <run-id> --credential-ref secret://github/recovery` to
+`restore --review`. Use a configured GitHub credential with read access
+to the repository. For an encrypted local store, point `--data-dir` to
+the directory holding that store. The command uses the saved GitHub.com
+repository, branches, and pushed commit. It reports a match only when GitHub
+returns one pull request with the same identity and Dispatcher marker.
+An unconfirmed result leaves the operation unresolved. Startup remains
+blocked while the other external effects are reconciled.
+
 ## Inspect orphan workspaces and processes
 
 Run the read-only report against an existing data directory:

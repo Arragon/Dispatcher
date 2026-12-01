@@ -29,6 +29,10 @@ export function restoreLocalDatabase(bundleDirectory:string,targetDirectory:stri
 }
 
 export function reviewLocalRestore(targetDirectory: string) {
+  return readLocalRestoreSnapshot(targetDirectory, readRestoreReview);
+}
+
+export function readLocalRestoreSnapshot<T>(targetDirectory: string, read: (path: string) => T): T {
   const root = resolve(targetDirectory), source = join(root, "dispatcher.sqlite");
   const markerIdentity = () => {
     const stat = lstatSync(source + ".restore-pending", { bigint: true, throwIfNoEntry: false });
@@ -41,7 +45,7 @@ export function reviewLocalRestore(targetDirectory: string) {
   const before = markerIdentity();
   const snapshot = copyStableDatabaseSnapshot(source, 2 * 1024 * 1024 * 1024);
   try {
-    const review = readRestoreReview(snapshot.path);
+    const review = read(snapshot.path);
     if (!isDeepStrictEqual(before, markerIdentity())) throw Error("RESTORE_REVIEW_SOURCE_CHANGED");
     return review;
   } finally {

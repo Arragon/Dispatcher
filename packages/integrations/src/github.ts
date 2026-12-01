@@ -12,6 +12,9 @@ export interface GitTransport {
   push(repository: RepositoryRef, branch: string): Promise<{ commit: string }>;
 }
 
+type PullRequestIdentity = Pick<DeliveryRequest,
+  "repository" | "headBranch" | "baseBranch" | "idempotencyKey" | "expectedHeadCommit">;
+
 const execFileAsync = promisify(execFile);
 
 export class LocalGitTransport implements GitTransport {
@@ -106,10 +109,63 @@ export class GitHubScmConnector implements ScmAdapter {
   async push(repository: RepositoryRef, branch: string): Promise<{ commit: string }> {
     return this.options.transport.push(repository, branch);
   }
+  /** Evidence for recovery. A missing match never grants permission to retry. */
+  async observePullRequest(
+    input: PullRequestIdentity & { expectedHeadCommit: string; expectedPullRequestUrl?: string; signal?: AbortSignal },
+  ): Promise<{ state: "matched"; pullRequest: PullRequestStatus } | { state: "unconfirmed" }> {
+    const { repository, headBranch, baseBranch, idempotencyKey, expectedHeadCommit, expectedPullRequestUrl, signal } = input;
+    const identity = {
+      repository: { owner: repository.owner, name: repository.name },
+      headBranch, baseBranch, idempotencyKey, expectedHeadCommit,
+    };
+    const endpoint = new URL(this.apiBase);
+    if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.search || endpoint.hash ||
+        ![identity.repository.owner, identity.repository.name].every(part => /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(part)) ||
+        !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(expectedHeadCommit) ||
+        ![headBranch, baseBranch, idempotencyKey].every(value => typeof value === "string" && value.length > 0 && value.length <= 512)) {
+      throw new ConnectorError("PERMANENT", "GitHub recovery lookup has an invalid identity", { retryable: false, operation: "read" });
+    }
+    const authorize = () => {
+      if (signal?.aborted) throw new ConnectorError("CONFLICT", "GitHub recovery lookup was cancelled", { retryable: false, operation: "read" });
+    };
+    authorize();
+    const candidates = await this.request(this.pullRequestLookupPath(identity), {
+      method: "GET", redirect: "error", ...(signal ? { signal } : {}),
+    }, authorize);
+    if (!Array.isArray(candidates)) {
+      throw new ConnectorError("PERMANENT", "GitHub returned invalid PR lookup metadata", { retryable: false, operation: "read" });
+    }
+    // A full page does not establish uniqueness across later results.
+    if (candidates.length >= 100) return { state: "unconfirmed" };
+    let match: PullRequestStatus | undefined;
+    for (const candidate of candidates) {
+      let qualified: PullRequestStatus;
+      try {
+        qualified = this.qualifiedPullRequest(candidate, identity, false);
+      } catch (error) {
+        if (!(error instanceof ConnectorError)) throw error;
+        continue;
+      }
+      if (match) return { state: "unconfirmed" };
+      match = qualified;
+    }
+    if (!match || match.headCommit !== expectedHeadCommit ||
+        expectedPullRequestUrl !== undefined && match.url !== expectedPullRequestUrl) {
+      return { state: "unconfirmed" };
+    }
+    return { state: "matched", pullRequest: match };
+  }
+
+  private pullRequestLookupPath(request: PullRequestIdentity): string {
+    const { repository, headBranch, baseBranch } = request;
+    const repositoryPath = `/repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.name)}`;
+    return `${repositoryPath}/pulls?state=all&head=${encodeURIComponent(`${repository.owner}:${headBranch}`)}&base=${encodeURIComponent(baseBranch)}&per_page=100`;
+  }
+
   async createOrGetPullRequest(request: DeliveryRequest): Promise<PullRequestStatus> {
     assertDeliveryGate(request);
     const authority=()=>{if(request.signal?.aborted)throw new ConnectorError("CONFLICT","PR operation was cancelled",{retryable:false,operation:"delivery"});request.assertAuthority?.("pull-request");},repositoryPath=`/repos/${encodeURIComponent(request.repository.owner)}/${encodeURIComponent(request.repository.name)}`;
-    const existing=await this.request(`${repositoryPath}/pulls?state=all&head=${encodeURIComponent(`${request.repository.owner}:${request.headBranch}`)}&base=${encodeURIComponent(request.baseBranch)}&per_page=100`,{...(request.signal?{signal:request.signal}:{})},authority);
+    const existing=await this.request(this.pullRequestLookupPath(request),{...(request.signal?{signal:request.signal}:{})},authority);
     if(!Array.isArray(existing)||existing.length>100)throw new ConnectorError("PERMANENT","GitHub returned invalid PR lookup metadata",{retryable:false,operation:"read"});
     for(const candidate of existing){if(!request.expectedHeadCommit)return githubPullRequest(candidate);try{return this.qualifiedPullRequest(candidate,request);}catch{/* A different or changed PR is not this creation receipt. */}}
     if(existing.length||request.creationAllowed===false)throw new ConnectorError("CONFLICT","PR creation outcome is unconfirmed; reconcile the existing request before creating another",{retryable:false,operation:"delivery"});
@@ -119,13 +175,13 @@ export class GitHubScmConnector implements ScmAdapter {
     },authority,request.beforeCreate);
     return request.expectedHeadCommit?this.qualifiedPullRequest(created,request):githubPullRequest(created);
   }
-  private qualifiedPullRequest(value:unknown,request:DeliveryRequest):PullRequestStatus{
+  private qualifiedPullRequest(value:unknown,request:PullRequestIdentity,compareCommit=true):PullRequestStatus{
     const invalid=():never=>{throw new ConnectorError("CONFLICT","PR receipt does not match its frozen repository, branches, commit or marker",{retryable:false,operation:"delivery"});};
     const object=(value:unknown):Record<string,unknown>=>value&&typeof value==="object"&&!Array.isArray(value)?value as Record<string,unknown>:{};
     const row=object(value),head=object(row.head),base=object(row.base),repository=`${request.repository.owner}/${request.repository.name}`.toLowerCase();let url:URL,api:URL;
     try{url=new URL(String(row.html_url));api=new URL(this.apiBase);}catch{return invalid();}
     const path=url.pathname.split("/"),number=Number(path[4]),host=api.hostname==="api.github.com"?"github.com":api.hostname;
-    if(url.protocol!=="https:"||url.username||url.password||url.search||url.hash||url.hostname!==host||path.length!==5||`${path[1]}/${path[2]}`.toLowerCase()!==repository||path[3]!=="pull"||!Number.isSafeInteger(number)||number<1||row.number!==number||!["open","closed"].includes(String(row.state))||typeof row.body!=="string"||!row.body.includes(`<!-- dispatcher:${request.idempotencyKey} -->`)||typeof request.expectedHeadCommit!=="string"||!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(request.expectedHeadCommit)||head.sha!==request.expectedHeadCommit||head.ref!==request.headBranch||base.ref!==request.baseBranch||String(object(head.repo).full_name).toLowerCase()!==repository||String(object(base.repo).full_name).toLowerCase()!==repository)return invalid();
+    if(url.protocol!=="https:"||url.username||url.password||url.search||url.hash||url.hostname!==host||path.length!==5||`${path[1]}/${path[2]}`.toLowerCase()!==repository||path[3]!=="pull"||!Number.isSafeInteger(number)||number<1||row.number!==number||!["open","closed"].includes(String(row.state))||typeof row.body!=="string"||!row.body.includes(`<!-- dispatcher:${request.idempotencyKey} -->`)||typeof request.expectedHeadCommit!=="string"||!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(request.expectedHeadCommit)||compareCommit&&head.sha!==request.expectedHeadCommit||head.ref!==request.headBranch||base.ref!==request.baseBranch||String(object(head.repo).full_name).toLowerCase()!==repository||String(object(base.repo).full_name).toLowerCase()!==repository)return invalid();
     return githubPullRequest(value);
   }
   async getPullRequest(repository: RepositoryRef, number: number): Promise<PullRequestStatus> {

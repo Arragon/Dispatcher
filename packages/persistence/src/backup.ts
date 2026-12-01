@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isGitDeliveryTarget } from "@dispatcher/domain";
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
@@ -36,7 +37,7 @@ export function inspectDispatcherDatabase(path:string):DatabaseInspection {
 
 /** Reads a private copy of a prepared restore. Its receipts describe the backup,
  * and cannot prove what happened on the original deployment after capture. */
-export function readRestoreReview(path: string) {
+function withPreparedRestore<T>(path: string, read: (db: DatabaseSync, schemaVersion: number, snapshotSha256: string) => T): T {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     db.exec("BEGIN");
@@ -57,6 +58,14 @@ export function readRestoreReview(path: string) {
         !/^[a-f0-9]{64}$/.test(provenance.snapshotSha256)) {
       fail("RESTORE_REVIEW_BARRIER_INVALID");
     }
+    return read(db, schemaVersion, provenance.snapshotSha256);
+  } finally {
+    db.close();
+  }
+}
+
+export function readRestoreReview(path: string) {
+  return withPreparedRestore(path, (db, schemaVersion, snapshotSha256) => {
     const rows = (query: string) => {
       const result = db.prepare(query + " LIMIT 1001").all();
       if (result.length > 1000 || result.some(row =>
@@ -66,7 +75,7 @@ export function readRestoreReview(path: string) {
       return result;
     };
     return {
-      version: 1 as const, schemaVersion, snapshotSha256: provenance.snapshotSha256,
+      version: 1 as const, schemaVersion, snapshotSha256,
       activation: "blocked" as const, effectsAfterBackup: "unverified" as const,
       runs: rows(`
         SELECT substr(id, 1, 513) AS id,
@@ -107,9 +116,53 @@ export function readRestoreReview(path: string) {
         FROM delivery_evidence ORDER BY id
       `),
     };
-  } finally {
-    db.close();
-  }
+  });
+}
+
+export function readRestoreGitHubIdentity(path: string, runId: string) {
+  return withPreparedRestore(path, (db, _schemaVersion, snapshotSha256) => {
+    const query = db.prepare(`
+      SELECT CASE WHEN length(CAST(document_json AS BLOB))<=1048576 THEN document_json END AS document
+      FROM entities WHERE kind=? AND id=?
+    `);
+    const object = (value: unknown): Record<string, unknown> =>
+      value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+    const read = (kind: string) => {
+      const raw = query.get(kind, runId)?.document;
+      return typeof raw === "string" ? object(JSON.parse(raw)) : {};
+    };
+    const run = read("run"), result = read("run-result"), selection = read("run-delivery-selection");
+    const push = object(result.push), target = selection.target;
+    const generation = run.generation;
+    if (run.id !== runId || typeof run.taskId !== "string" || typeof generation !== "number" ||
+        !Number.isSafeInteger(generation) || generation < 1 ||
+        result.version !== 1 || result.runId !== runId || result.taskId !== run.taskId ||
+        result.generation !== generation || result.deliveryType !== "pull-request" ||
+        (result.deliveryState !== "pushed" && result.deliveryState !== "complete") ||
+        push.version !== 1 || push.runId !== runId || push.generation !== generation ||
+        typeof push.pushedAt !== "string" || !Number.isFinite(Date.parse(push.pushedAt)) ||
+        !isGitDeliveryTarget(target) || target.host !== "github.com" ||
+        selection.version !== 1 || selection.repository !== target.repository ||
+        typeof selection.scmConnectorId !== "string" || !selection.scmConnectorId ||
+        !isDeepStrictEqual(push.target, target) ||
+        typeof selection.baseBranch !== "string" || typeof push.branch !== "string" ||
+        push.branch !== run.branch || push.branch !== result.branch ||
+        typeof push.commit !== "string" ||
+        (result.prUrl !== undefined && typeof result.prUrl !== "string") ||
+        (result.deliveryState === "complete" && (typeof result.prUrl !== "string" || run.prUrl !== result.prUrl)) ||
+        (run.prUrl !== undefined && run.prUrl !== result.prUrl)) {
+      fail("RESTORE_GITHUB_IDENTITY_UNCONFIRMED");
+    }
+    const [owner, name] = target.repository.split("/") as [string, string];
+    return {
+      snapshotSha256, runId, generation,
+      identity: {
+        repository: { owner, name }, headBranch: push.branch, baseBranch: selection.baseBranch,
+        expectedHeadCommit: push.commit, idempotencyKey: `delivery:${runId}:${generation}`,
+        ...(typeof result.prUrl === "string" ? { expectedPullRequestUrl: result.prUrl } : {}),
+      },
+    };
+  });
 }
 export interface RecoveryInventory {
  version:1;schemaVersion:number;reconciliationRequired:boolean;unresolvedWorkspaceReferences:number;runIds:string[];

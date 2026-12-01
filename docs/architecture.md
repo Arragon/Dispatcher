@@ -186,6 +186,10 @@ database-only artifact; no reconciliation or runtime activation is implied.
 The restore review reads a private snapshot of a prepared target and reports
 identity and state for saved execution and external operations. Both restore
 barriers remain in force. These records do not settle effects after the backup.
+For a saved GitHub.com push, restore review can check the original repository,
+branches, commit, and Dispatcher marker through the SCM connector. It resolves
+the operator-selected credential only after the saved identity is established
+and issues a read request. Absent or ambiguous evidence leaves delivery unresolved.
 Offline service-upgrade preparation requires unloaded supervision, exclusive data
 ownership, normalized pinned definitions, equal schema/writer contracts and no
 active/uncertain work or native bindings. Its reviewed plan binds definition,
