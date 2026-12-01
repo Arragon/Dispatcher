@@ -99,7 +99,7 @@ export function readQuiescentRestoreSource(path: string, identity: string, direc
   } finally { db.close(); }
 }
 
-/** Transfers a durable source fence to one verified copy of the captured data. */
+/** Transfers a stopped source to one verified copy of the captured data. */
 export function activateOfflineRestore(input: {
   sourceDirectory: string; targetDirectory: string; confirmed: boolean; bundleDirectory?: string;
 }) {
@@ -136,23 +136,29 @@ export function activateOfflineRestore(input: {
       let sourceSnapshot: ReturnType<typeof copyStableDatabaseSnapshot> | undefined;
       try {
         const plan = readOfflineRestoreHandover(targetSnapshot.path, targetIdentity);
-        const allowFileLoss = sourceArchive && plan.origin.directoryIdentity !== undefined;
-        if (!allowFileLoss) {
+        const { origin, snapshotSha256 } = plan;
+        const online = "mode" in origin;
+        const seal = online ? undefined : sealText(origin, snapshotSha256);
+        const fence = JSON.stringify({ version: 1, kind: online ? "online-backup-handover" : "offline-restore-handover", targetIdentity, snapshotSha256,
+          ...(origin.directoryIdentity ? { directoryIdentity: origin.directoryIdentity } : {}),
+        }) + "\n";
+        const existingFence = readMarker(sourceMarker);
+        if (online && !sourceArchive && !(plan.databaseApproved && targetMarkerBefore === undefined)) {
+          throw Error("RESTORE_ACTIVATION_ONLINE_BUNDLE_REQUIRED");
+        }
+        const requireOriginalFile = online ? existingFence === undefined
+          : !(sourceArchive && origin.directoryIdentity !== undefined);
+        if (requireOriginalFile) {
           if (!existsSync(sourcePath)) throw Error("RESTORE_ACTIVATION_ORIGINAL_DATABASE_MISSING");
           sourceIdentity = backupDirectoryIdentity(source);
         }
         if ((!plan.databaseApproved && targetMarkerBefore === undefined) ||
-            (allowFileLoss ? plan.origin.directoryIdentity !== sourceDirectoryIdentity : plan.origin.identity !== sourceIdentity)) {
+            (requireOriginalFile && origin.identity !== sourceIdentity) ||
+            (!requireOriginalFile && origin.directoryIdentity !== sourceDirectoryIdentity)) {
           throw Error("RESTORE_ACTIVATION_ORIGIN_MISMATCH");
         }
-        const { snapshotSha256 } = plan;
-        const seal = sealText(plan.origin, snapshotSha256);
-        const fence = JSON.stringify({ version: 1, kind: "offline-restore-handover", targetIdentity, snapshotSha256,
-          ...(plan.origin.directoryIdentity ? { directoryIdentity: plan.origin.directoryIdentity } : {}),
-        }) + "\n";
-        const existingFence = readMarker(sourceMarker);
-        if (existingFence === undefined) throw Error("RESTORE_ACTIVATION_SOURCE_UNFENCED");
-        if (existingFence !== seal && existingFence !== fence) throw Error("RESTORE_SOURCE_ALREADY_FENCED");
+        if (!online && existingFence === undefined) throw Error("RESTORE_ACTIVATION_SOURCE_UNFENCED");
+        if (existingFence !== undefined && existingFence !== seal && existingFence !== fence) throw Error("RESTORE_SOURCE_ALREADY_FENCED");
         if (plan.databaseApproved && existingFence !== fence) throw Error("RESTORE_ACTIVATION_SOURCE_UNFENCED");
         if (plan.databaseApproved && targetMarkerBefore === undefined) {
           return { version: 1 as const, state: "already-activated" as const, snapshotSha256 };
@@ -164,8 +170,8 @@ export function activateOfflineRestore(input: {
           if (existsSync(sourceSnapshot.path + "-wal") || snapshotFileHash(sourceSnapshot.path) !== snapshotSha256) {
             throw Error("RESTORE_ACTIVATION_ARCHIVE_MISMATCH");
           }
-        } else if (sourceIdentity === undefined || !isDeepStrictEqual(plan.origin, readQuiescentRestoreSource(
-          sourceSnapshot.path, sourceIdentity, plan.origin.directoryIdentity === undefined ? undefined : sourceDirectoryIdentity,
+        } else if (online || sourceIdentity === undefined || !isDeepStrictEqual(origin, readQuiescentRestoreSource(
+          sourceSnapshot.path, sourceIdentity, origin.directoryIdentity === undefined ? undefined : sourceDirectoryIdentity,
         ))) {
           throw Error("RESTORE_ACTIVATION_SOURCE_CHANGED");
         }
@@ -175,10 +181,26 @@ export function activateOfflineRestore(input: {
         // fenced. Verify its current contents, rather than an earlier copy.
         verifyOfflineRestoreContents(
           plan.databaseApproved ? targetPath : targetSnapshot.path, sourceSnapshot.path, targetIdentity,
-          sourceArchive ? plan.origin : undefined,
+          sourceArchive ? origin : undefined,
         );
+        if (online && existingFence === undefined) {
+          // No seal covered the period since capture. Require both source
+          // quiescence and equality with the verified archive before fencing.
+          const original = copyStableDatabaseSnapshot(sourcePath, 2 * 1024 * 1024 * 1024);
+          try {
+            readQuiescentRestoreSource(original.path, origin.identity, sourceDirectoryIdentity);
+            verifyOfflineRestoreContents(targetSnapshot.path, original.path, targetIdentity, undefined, { stoppedOnlineSource: true });
+          } catch (error) {
+            if (error instanceof Error && error.message === "RESTORE_ACTIVATION_TARGET_CHANGED") {
+              throw Error("RESTORE_ACTIVATION_SOURCE_CHANGED: the original database has changed since the online backup.", { cause: error });
+            }
+            throw error;
+          } finally { original.close(); }
+          if (origin.directoryIdentity !== sourceDirectoryIdentity) throw Error("RESTORE_ACTIVATION_ORIGIN_MISMATCH");
+        }
         if (!input.confirmed) return { version: 1 as const, state: "ready" as const, snapshotSha256 };
-        if (existingFence === seal) writeSourceFence(source, sourceMarker, fence, seal);
+        assertDirectories();
+        if (existingFence === undefined || existingFence === seal) writeSourceFence(source, sourceMarker, fence, existingFence);
         else {
           sync(sourceMarker);
           sync(source, true);

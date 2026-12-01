@@ -334,8 +334,25 @@ pnpm dispatcher -- restore --activate --source-data-dir /absolute/original --tar
 
 Use the same command without `--confirm` for a preview. This path checks the
 bundle against the digest recorded in the seal and compares the entire prepared
-database with the archive. Recoveries from ordinary or online backups, or after
-loss of the original directory or its seal, require separate reconciliation.
+database with the archive.
+
+An online backup taken from the original Controller can also be handed over
+after that Controller has stopped. Prepare a restore copy from the online
+bundle, then use the same `restore --activate` command with that bundle. The
+first activation needs the original directory, instance lock and readable
+database. Dispatcher checks the original for pending work and compares
+its schema and rows with the archive and prepared copy. Empty native shutdown
+reports and the stopped embedded Runner's presence timestamps are treated as
+bookkeeping. Every actual receipt and task revision is still compared. If work continued
+after the backup or the source still has unresolved effects, it reports the
+problem before writing the startup fence. Confirmation fences the original
+directory and enables a single copy.
+
+If an online handover is interrupted after the original directory was fenced,
+use the same bundle and target to finish. When the original file was lost
+before fencing, or the backup lacks the original instance identity, prepare
+and review the copy for reconciliation. Recovering a missing original
+directory or its seal requires separate evidence.
 
 Use `restore --review` after preparing the copy. It lists saved runs, pending
 and failed notifications, native bindings and unresolved commands, and

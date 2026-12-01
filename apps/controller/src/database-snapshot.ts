@@ -3,24 +3,10 @@ import {createHash} from "node:crypto";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {isDeepStrictEqual} from "node:util";
-import {DatabaseCompatibilityError,INSTANCE_LOCK_FILE} from "@dispatcher/persistence";
+import {DatabaseCompatibilityError} from "@dispatcher/persistence";
+export {backupDirectoryIdentity} from "@dispatcher/persistence";
 function present(path:string):boolean {
   try{lstatSync(path);return true;}catch(error){if(error&&typeof error==="object"&&"code" in error&&error.code==="ENOENT")return false;throw error;}
-}
-
-export function backupDirectoryIdentity(directory: string, includeDatabase = true) {
-  const identify = (path: string, isDirectory: boolean) => {
-    const stat = lstatSync(path, { bigint: true });
-    if ((isDirectory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n) ||
-        (stat.mode & 0o022n) !== 0n || (process.getuid && stat.uid !== BigInt(process.getuid()))) {
-      throw Error("RESTORE_ACTIVATION_DIRECTORY_UNSAFE");
-    }
-    return [stat.dev.toString(), stat.ino.toString()];
-  };
-  return createHash("sha256").update(JSON.stringify([directory, identify(directory, true),
-    ...(includeDatabase ? [identify(join(directory, "dispatcher.sqlite"), false)] : []),
-    identify(join(directory, INSTANCE_LOCK_FILE), false),
-  ])).digest("hex");
 }
 
 export function snapshotFileHash(path:string):string {

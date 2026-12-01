@@ -693,6 +693,85 @@ describe("restore review", () => {
 });
 
 describe("online database backup", () => {
+  it("hands over an ordinary online backup after verifying the stopped source and fencing it", async () => {
+    const directory = root(), source = join(directory, "dispatcher.sqlite");
+    const bundle = join(root(), "bundle"), restored = join(root(), "restored"), duplicate = join(root(), "another-copy");
+    const lock = acquireInstanceLock(directory), writer = new DispatcherDatabase(source);
+    const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const activate = (target: string, confirm = false) => spawnSync(process.execPath, ["--import", "tsx", cli,
+      "restore", "--activate", "--source-data-dir", directory, "--target-data-dir", target, "--bundle", bundle,
+      ...(confirm ? ["--confirm"] : [])], { timeout: 5000 });
+    const sourceMarker = source + ".restore-pending";
+    const runner = { id: "local", displayName: "Local", capabilities: ["embedded"], capacity: 1 };
+    try {
+      writer.writeConfigState(0, { schemaVersion: 1, updatedAt: new Date().toISOString(),
+        document: { runners: [{ id: runner.id, mode: "embedded" }] } });
+      writer.saveEntity("runner", runner.id, { ...runner, state: "ONLINE", lastSeenAt: "2026-12-01T00:00:00.000Z" });
+      writer.writeCanonicalTask("retained-task", 0, { id: "retained-task", revision: 1, state: "BACKLOG" });
+      await createLocalDatabaseBackup(directory, bundle, { online: true });
+      for (const target of [restored, duplicate]) restoreLocalDatabase(bundle, target, { execute: true, confirmed: true });
+      const busy = activate(restored, true);
+      expect(busy.status).toBe(1);
+      expect(busy.stderr.toString()).toContain("DATA_DIRECTORY_IN_USE");
+      expect(existsSync(sourceMarker)).toBe(false);
+    } finally {
+      writer.close();
+      lock.release();
+    }
+
+    const targetPath = join(restored, "dispatcher.sqlite"), archivedPath = join(bundle, "dispatcher.sqlite");
+    const archiveHash = hash(archivedPath);
+    const stagedSource = source + ".moved";
+    renameSync(source, stagedSource);
+    try {
+      const missing = activate(restored, true);
+      expect(missing.status).toBe(1);
+      expect(missing.stderr.toString()).toContain("RESTORE_ACTIVATION_ORIGINAL_DATABASE_MISSING");
+      expect(existsSync(sourceMarker)).toBe(false);
+    } finally {
+      renameSync(stagedSource, source);
+    }
+
+    const extra = new DispatcherDatabase(source);
+    try {
+      const at = new Date().toISOString();
+      extra.saveEntity("native-runtime-local-disconnect", "empty-stop", { version: 1, id: "empty-stop", profileId: "pi", at, receipts: [] });
+      extra.saveEntity("native-runtime-disconnect", "pi", { profileId: "pi", backendId: "pi-rpc", observedAt: at, receipts: [{ status: "unknown" }] });
+      extra.saveEntity("runner", runner.id, { ...runner, state: "OFFLINE", lastSeenAt: at });
+    } finally { extra.close(); }
+    const changed = activate(restored, true);
+    expect(changed.status).toBe(1);
+    expect(changed.stderr.toString()).toContain("RESTORE_ACTIVATION_SOURCE_CHANGED");
+    expect(existsSync(sourceMarker)).toBe(false);
+    expect(inspectDispatcherDatabase(targetPath).reconciliationRequired).toBe(true);
+    const repaired = new DispatcherDatabase(source);
+    try {
+      repaired.saveEntity("native-runtime-disconnect", "pi", {
+        profileId: "pi", backendId: "pi-rpc", observedAt: new Date().toISOString(), receipts: [],
+      });
+    } finally { repaired.close(); }
+
+    const originalHash = hash(source), preview = activate(restored);
+    expect(preview.status, preview.stderr.toString()).toBe(0);
+    expect(JSON.parse(preview.stdout.toString())).toMatchObject({ state: "ready", snapshotSha256: archiveHash });
+    expect(existsSync(sourceMarker)).toBe(false);
+    const done = activate(restored, true);
+    expect(done.status, done.stderr.toString()).toBe(0);
+    expect(JSON.parse(done.stdout.toString())).toMatchObject({ state: "activated", snapshotSha256: archiveHash });
+    expect(hash(archivedPath)).toBe(archiveHash);
+    expect(hash(source)).toBe(originalHash);
+    expect(readFileSync(sourceMarker, "utf8")).toContain("online-backup-handover");
+    expect(() => new DispatcherDatabase(source)).toThrow("RESTORE_RECONCILIATION_REQUIRED");
+    const newOwner = new DispatcherDatabase(targetPath);
+    try { expect(newOwner.getCanonicalTask("retained-task")).toMatchObject({ revision: 1, document: { state: "BACKLOG" } }); }
+    finally { newOwner.close(); }
+    expect(JSON.parse(activate(restored, true).stdout.toString())).toMatchObject({ state: "already-activated" });
+    const blocked = activate(duplicate, true);
+    expect(blocked.status).toBe(1);
+    expect(blocked.stderr.toString()).toContain("RESTORE_SOURCE_ALREADY_FENCED");
+    expect(inspectDispatcherDatabase(join(duplicate, "dispatcher.sqlite")).reconciliationRequired).toBe(true);
+  });
+
   it("backs up committed WAL records through the CLI while a local writer owns the database", () => {
     const directory = root();
     const source = join(directory, "dispatcher.sqlite");

@@ -13,10 +13,26 @@ export interface DispatcherBackupManifest {version:1;databaseFile:"dispatcher.sq
 export interface DatabaseInspection {schemaVersion:number;integrity:boolean;inventory:BackupInventory;reconciliationRequired:boolean;}
 export interface DispatcherRestorePlan {version:1;applied:boolean;schemaVersion:number;snapshotSha256:string;inventory:BackupInventory;reconciliationRequired:true;}
 export interface OfflineBackupOrigin { identity:string;mainSha256:string;walSha256:string|null;directoryIdentity?:string }
+export interface OnlineBackupOrigin { mode: "online"; identity: string; directoryIdentity: string }
+type BackupOrigin = OfflineBackupOrigin | OnlineBackupOrigin;
 const RESTORE_ACTIVATION_KIND = "database-restore-activation";
 export const RESTORE_PREPARED_MARKER = '{"version":1}\n';
 const MAX_DATABASE_BYTES=2*1024*1024*1024;
 function fail(code:string):never{throw new DatabaseCompatibilityError(code);}
+export function backupDirectoryIdentity(directory: string, includeDatabase = true) {
+  const identify = (path: string, isDirectory: boolean) => {
+    const stat = lstatSync(path, { bigint: true });
+    if ((isDirectory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n) ||
+        (stat.mode & 0o022n) !== 0n || (process.getuid && stat.uid !== BigInt(process.getuid()))) {
+      throw Error("RESTORE_ACTIVATION_DIRECTORY_UNSAFE");
+    }
+    return [stat.dev.toString(), stat.ino.toString()];
+  };
+  return createHash("sha256").update(JSON.stringify([directory, identify(directory, true),
+    ...(includeDatabase ? [identify(join(directory, "dispatcher.sqlite"), false)] : []),
+    identify(join(directory, INSTANCE_LOCK_FILE), false),
+  ])).digest("hex");
+}
 function regular(path:string,maxBytes:number):number {
   const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try{const info=fstatSync(fd);if(!info.isFile()||info.size<1||info.size>maxBytes)fail("BACKUP_FILE_INVALID");return fd;}catch(error){closeSync(fd);throw error;}
@@ -158,6 +174,19 @@ function offlineBackupOrigin(value: unknown): OfflineBackupOrigin | undefined {
   }
 }
 
+function backupOrigin(value: unknown): BackupOrigin | undefined {
+  const { mode, identity, directoryIdentity } = object(value);
+  if (mode !== "online") return offlineBackupOrigin(value);
+  if (typeof identity === "string" && typeof directoryIdentity === "string" &&
+      [identity, directoryIdentity].every(part => /^[a-f0-9]{64}$/.test(part))) {
+    return { mode, identity, directoryIdentity };
+  }
+}
+
+function readBackupOrigin(record: Record<string, unknown>) {
+  return backupOrigin(record.onlineOrigin ?? record.offlineOrigin);
+}
+
 export function readOfflineRestoreHandover(path: string, targetIdentity: string) {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
@@ -172,12 +201,12 @@ export function readOfflineRestoreHandover(path: string, targetIdentity: string)
     };
     if (restoreReconciliationRequired(db)) {
       const { snapshotSha256 } = preparedRestoreProvenance(db);
-      const origin = offlineBackupOrigin(read(RESTORE_BARRIER_KIND, "active").offlineOrigin);
+      const origin = readBackupOrigin(read(RESTORE_BARRIER_KIND, "active"));
       if (!origin) fail("RESTORE_OFFLINE_ORIGIN_REQUIRED");
       return { origin, snapshotSha256, databaseApproved: false };
     }
     const receipt = read(RESTORE_ACTIVATION_KIND, targetIdentity);
-    const origin = offlineBackupOrigin(receipt.origin);
+    const origin = backupOrigin(receipt.origin);
     const snapshotSha256 = receipt.snapshotSha256;
     if (!origin || receipt.version !== 1 || typeof snapshotSha256 !== "string" || !/^[a-f0-9]{64}$/.test(snapshotSha256)) {
       fail("RESTORE_ACTIVATION_NOT_PREPARED");
@@ -193,15 +222,17 @@ export function readOfflineRestoreHandover(path: string, targetIdentity: string)
   }
 }
 
-/** Compares the whole database against the frozen source, excluding the two target-local records. */
-function assertOfflineRestoreContents(db: DatabaseSync, sourcePath: string, targetIdentity: string, archiveOrigin?: OfflineBackupOrigin) {
+/** Compares the database against the source with explicit exclusions for local recovery records. */
+function assertOfflineRestoreContents(
+  db: DatabaseSync, sourcePath: string, targetIdentity: string, archiveOrigin?: BackupOrigin, stoppedOnlineSource = false,
+) {
   db.prepare("ATTACH DATABASE ? AS restore_source").run(sourcePath);
   if (archiveOrigin) {
     const row = db.prepare(`SELECT CASE WHEN length(CAST(document_json AS BLOB))<=4096 THEN document_json END AS document
       FROM restore_source.entities WHERE kind=? AND id='active'`).get(DATABASE_ARCHIVE_KIND);
-    let origin: OfflineBackupOrigin | undefined;
+    let origin: BackupOrigin | undefined;
     try {
-      if (typeof row?.document === "string") origin = offlineBackupOrigin(object(JSON.parse(row.document)).offlineOrigin);
+      if (typeof row?.document === "string") origin = readBackupOrigin(object(JSON.parse(row.document)));
     } catch { fail("RESTORE_ACTIVATION_ARCHIVE_MISMATCH"); }
     if (!isDeepStrictEqual(origin, archiveOrigin)) fail("RESTORE_ACTIVATION_ARCHIVE_MISMATCH");
   }
@@ -214,11 +245,41 @@ function assertOfflineRestoreContents(db: DatabaseSync, sourcePath: string, targ
   }
   for (const { name } of db.prepare("SELECT name FROM main.sqlite_schema WHERE type='table'").all()) {
     if (typeof name !== "string" || !/^[a-z_][a-z0-9_]*$/.test(name)) fail("RESTORE_ACTIVATION_TARGET_CHANGED");
-    const main = `SELECT * FROM main."${name}"`;
-    const where = name === "entities" ? " WHERE NOT ((kind=? AND id='active') OR (kind=? AND id=?))" : "";
+    // Stopping an idle native profile can add or refresh an empty shutdown
+    // report. Keep every recorded receipt and all other rows in the comparison.
+    const emptyShutdown = name === "entities" && stoppedOnlineSource ? ` AND NOT COALESCE((
+      (kind='native-runtime-disconnect'
+        AND json_type(document_json,'$.profileId')='text'
+        AND json_type(document_json,'$.backendId')='text'
+        AND json_type(document_json,'$.observedAt')='text'
+        AND (SELECT COUNT(*) FROM json_each(document_json))=4
+      OR kind='native-runtime-local-disconnect'
+        AND json_extract(document_json,'$.version')=1
+        AND json_extract(document_json,'$.id')=id
+        AND json_type(document_json,'$.profileId')='text'
+        AND json_type(document_json,'$.at')='text'
+        AND (SELECT COUNT(*) FROM json_each(document_json))=5)
+      AND json_type(document_json,'$.receipts')='array'
+      AND json_array_length(document_json,'$.receipts')=0), 0)` : "";
+    const select = (schema: string) => {
+      if (name !== "entities" || !stoppedOnlineSource) return `SELECT * FROM ${schema}."${name}"`;
+      // The stopped embedded Runner refreshes its presence at shutdown.
+      // Compare identity, configuration and all other fields unchanged.
+      const stoppedEmbeddedRunner = `kind='runner' AND json_extract(document_json,'$.id')=id
+        AND json_extract(document_json,'$.state') IN ('ONLINE','DEGRADED','OFFLINE')
+        AND EXISTS (SELECT 1 FROM restore_source.config_state c, json_each(c.document_json,'$.runners') r
+          WHERE json_extract(r.value,'$.mode')='embedded' AND json_extract(r.value,'$.id')=e.id)
+        AND EXISTS (SELECT 1 FROM restore_source.entities local WHERE local.kind='runner' AND local.id=e.id
+          AND json_extract(local.document_json,'$.state')='OFFLINE')`;
+      return `SELECT kind,id,
+        CASE WHEN ${stoppedEmbeddedRunner} THEN json_remove(document_json,'$.state','$.lastSeenAt') ELSE document_json END,
+        CASE WHEN ${stoppedEmbeddedRunner} THEN '' ELSE updated_at END FROM ${schema}.entities e`;
+    };
+    const main = select("main");
+    const where = name === "entities" ? " WHERE NOT ((kind=? AND id='active') OR (kind=? AND id=?))" + emptyShutdown : "";
     const filter = where ? [RESTORE_BARRIER_KIND, RESTORE_ACTIVATION_KIND, targetIdentity] : [];
     const archiveFilter = name === "entities" && archiveOrigin ? [DATABASE_ARCHIVE_KIND] : [];
-    const source = `SELECT * FROM restore_source."${name}"${archiveFilter.length ? " WHERE NOT (kind=? AND id='active')" : ""}`;
+    const source = `${select("restore_source")}${archiveFilter.length ? " WHERE NOT (kind=? AND id='active')" : emptyShutdown ? " WHERE 1" : ""}${emptyShutdown}`;
     // Compare counts as well as the set of rows. All operational tables have
     // a unique row key, and the SQLite schema above is also part of the proof.
     if (differs(main + where, source, ...filter, ...archiveFilter) ||
@@ -228,11 +289,13 @@ function assertOfflineRestoreContents(db: DatabaseSync, sourcePath: string, targ
   }
 }
 
-export function verifyOfflineRestoreContents(path: string, sourcePath: string, targetIdentity: string, archiveOrigin?: OfflineBackupOrigin) {
+export function verifyOfflineRestoreContents(
+  path: string, sourcePath: string, targetIdentity: string, archiveOrigin?: BackupOrigin, options: { stoppedOnlineSource?: boolean } = {},
+) {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     db.exec("BEGIN");
-    assertOfflineRestoreContents(db, sourcePath, targetIdentity, archiveOrigin);
+    assertOfflineRestoreContents(db, sourcePath, targetIdentity, archiveOrigin, options.stoppedOnlineSource);
   } finally { db.close(); }
 }
 
@@ -652,9 +715,9 @@ export function approveOfflineRestoreHandover(
   targetIdentity: string, handover: ReturnType<typeof readOfflineRestoreHandover>, sourcePath: string, sourceArchive = false,
 ) {
   writePreparedRestore(directory, target, (db, snapshotSha256) => {
-    const row = db.prepare(`SELECT json_extract(document_json,'$.offlineOrigin') AS origin
+    const row = db.prepare(`SELECT CASE WHEN length(CAST(document_json AS BLOB))<=4096 THEN document_json END AS document
       FROM entities WHERE kind=? AND id='active'`).get(RESTORE_BARRIER_KIND);
-    const origin = typeof row?.origin === "string" ? offlineBackupOrigin(JSON.parse(row.origin)) : undefined;
+    const origin = typeof row?.document === "string" ? readBackupOrigin(object(JSON.parse(row.document))) : undefined;
     if (!origin || snapshotSha256 !== handover.snapshotSha256 || !isDeepStrictEqual(origin, handover.origin)) {
       fail("RESTORE_REVIEW_SOURCE_CHANGED");
     }
@@ -774,6 +837,18 @@ function onlineBackupSourceIdentity(source: string): Array<{ dev: bigint; ino: b
   });
 }
 
+function captureOnlineOrigin(source: string): OnlineBackupOrigin | undefined {
+  if (basename(source) !== "dispatcher.sqlite") return undefined;
+  const directory = realpathSync(dirname(source));
+  if (!lstatSync(join(directory, INSTANCE_LOCK_FILE), { throwIfNoEntry: false })) return undefined;
+  try {
+    return { mode: "online", identity: backupDirectoryIdentity(directory), directoryIdentity: backupDirectoryIdentity(directory, false) };
+  } catch (error) {
+    if (error instanceof Error && error.message === "RESTORE_ACTIVATION_DIRECTORY_UNSAFE") return undefined;
+    throw error;
+  }
+}
+
 export async function createDispatcherBackup(
   sourcePath: string,
   bundlePath: string,
@@ -781,10 +856,12 @@ export async function createDispatcherBackup(
 ): Promise<DispatcherBackupManifest> {
   const source = resolve(sourcePath);
   const onlineIdentity = options.online ? onlineBackupSourceIdentity(source) : undefined;
+  const onlineOrigin = options.online ? captureOnlineOrigin(source) : undefined;
   // A raw close on a live inode can release SQLite locks held by this process.
   const fd = onlineIdentity ? undefined : regular(source, MAX_DATABASE_BYTES);
   const assertOnlineIdentity = () => {
-    if (!isDeepStrictEqual(onlineBackupSourceIdentity(source), onlineIdentity)) fail("BACKUP_FILE_CHANGED");
+    if (!isDeepStrictEqual(onlineBackupSourceIdentity(source), onlineIdentity) ||
+        !isDeepStrictEqual(captureOnlineOrigin(source), onlineOrigin)) fail("BACKUP_FILE_CHANGED");
   };
   let db: DatabaseSync | undefined;
   try{
@@ -815,7 +892,8 @@ export async function createDispatcherBackup(
       db.exec("ROLLBACK");
     }
     const snapshot=new DatabaseSync(target);try{const writerProtocol=databaseWriterProtocol(snapshot);snapshot.function("dispatcher_writer_protocol",{deterministic:true},()=>writerProtocol);
-      const archiveRecord = { version: 1, ...(!options.online && options.offlineOrigin ? { offlineOrigin: options.offlineOrigin } : {}) };
+      const archiveRecord = { version: 1, ...(onlineOrigin ? { onlineOrigin } : {}),
+        ...(!options.online && options.offlineOrigin ? { offlineOrigin: options.offlineOrigin } : {}) };
       snapshot.prepare("INSERT OR REPLACE INTO entities(kind,id,document_json,updated_at) VALUES (?,?,?,?)").run(DATABASE_ARCHIVE_KIND,"active",JSON.stringify(archiveRecord),new Date().toISOString());snapshot.exec("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;");}finally{snapshot.close();}
     const state=inspectDispatcherDatabase(target);if(!state.integrity)fail("BACKUP_INTEGRITY_FAILED");const snapshotFd=regular(target,MAX_DATABASE_BYTES);let fingerprint:{sha256:string;bytes:number};try{fingerprint=digest(snapshotFd);}finally{closeSync(snapshotFd);}
     const manifest:DispatcherBackupManifest={version:1,databaseFile:"dispatcher.sqlite",capturedAt:new Date().toISOString(),schemaVersion:state.schemaVersion,...fingerprint,inventory:state.inventory};syncFile(target);writeFileSync(join(directory,"manifest.json"),JSON.stringify(manifest,null,2)+"\n",{flag:"wx",mode:0o600});syncFile(join(directory,"manifest.json"));syncDirectory(directory);syncDirectory(dirname(directory));return manifest;
@@ -842,14 +920,14 @@ export function restoreDispatcherBackup(bundlePath:string,targetDirectory:string
     const target=join(directory,".restore-incomplete.sqlite");writeFileSync(join(directory,"dispatcher.sqlite.restore-pending"),RESTORE_PREPARED_MARKER,{flag:"wx",mode:0o600});syncFile(join(directory,"dispatcher.sqlite.restore-pending"));syncDirectory(directory);syncDirectory(dirname(directory));const output=openSync(target,"wx",0o600);try{if(!isDeepStrictEqual(digest(fd,output),{sha256:manifest.sha256,bytes:manifest.bytes}))fail("BACKUP_CHECKSUM_MISMATCH");fsyncSync(output);}finally{closeSync(output);}
     // Only this private staging copy loses the archive marker. The final filename
     // remains blocked by the durable restore-pending file throughout preparation.
-    let origin: OfflineBackupOrigin | undefined;
+    let origin: BackupOrigin | undefined;
     const staging=new DatabaseSync(target);try{const writerProtocol=databaseWriterProtocol(staging);staging.function("dispatcher_writer_protocol",{deterministic:true},()=>writerProtocol);
       const archive=staging.prepare(`SELECT CASE WHEN length(CAST(document_json AS BLOB))<=4096 THEN document_json END AS document
         FROM entities WHERE kind=? AND id='active'`).get(DATABASE_ARCHIVE_KIND);
-      if(typeof archive?.document==="string")origin=offlineBackupOrigin(object(JSON.parse(archive.document)).offlineOrigin);
+      if(typeof archive?.document==="string")origin=readBackupOrigin(object(JSON.parse(archive.document)));
       staging.prepare("DELETE FROM entities WHERE kind=?").run(DATABASE_ARCHIVE_KIND);}finally{staging.close();}
     const restored=new DispatcherDatabase(target);try{restored.saveEntity(RESTORE_BARRIER_KIND,"active",{version:1,state:"RECONCILIATION_REQUIRED",snapshotSha256:manifest.sha256,capturedAt:manifest.capturedAt,restoredAt:new Date().toISOString(),
-      ...(origin?{offlineOrigin:{...origin}}:{})});restored.checkpoint();}finally{restored.close();}syncFile(target);linkSync(target,join(directory,"dispatcher.sqlite"));unlinkSync(target);syncDirectory(directory);syncDirectory(dirname(directory));return {...plan,applied:true};
+      ...(origin ? "mode" in origin ? { onlineOrigin: { ...origin } } : { offlineOrigin: { ...origin } } : {})});restored.checkpoint();}finally{restored.close();}syncFile(target);linkSync(target,join(directory,"dispatcher.sqlite"));unlinkSync(target);syncDirectory(directory);syncDirectory(dirname(directory));return {...plan,applied:true};
     }finally{ownership.release();}
   }finally{closeSync(fd);}
 }

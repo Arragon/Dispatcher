@@ -196,6 +196,14 @@ The seal also binds the original directory and instance lock separately from
 the database file. With both still present, the exact sealed archive can supply
 the content proof if the original SQLite file is lost. Activation verifies the
 archived database digest and compares its schema and rows with the target.
+Online backups retain the local origin identity when the original Controller
+lock file is available. A handover from one of these archives requires the
+stopped original to be quiescent and equivalent to the archive and prepared
+copy. Empty native shutdown reports and the stopped embedded Runner's presence
+can differ in the stopped source. Runtime receipts and Runner identity and
+configuration remain part of the comparison.
+The source fence is committed while both instance locks are held.
+An interrupted handover can resume with the same bundle, source and target.
 The restore review reads a private snapshot of a prepared target and reports
 identity and state for saved execution and external operations. Both restore
 barriers remain in force. These records do not settle effects after the backup.
