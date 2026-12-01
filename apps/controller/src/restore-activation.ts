@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, openSync, readFileSync,
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, openSync, readFileSync,
   realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,7 +8,7 @@ import { acquireInstanceLock, approveOfflineRestoreHandover, DATABASE_ARCHIVE_MA
   identifyRestoreReconciliationTarget, readOfflineRestoreHandover, RESTORE_PREPARED_MARKER,
   verifyOfflineRestoreContents, type OfflineBackupOrigin,
 } from "@dispatcher/persistence";
-import { backupDirectoryIdentity, copyStableDatabaseSnapshot } from "./database-snapshot.js";
+import { backupDirectoryIdentity, copyStableDatabaseSnapshot, snapshotFileHash } from "./database-snapshot.js";
 import { inspectUpgradeSnapshot } from "./service-upgrade.js";
 
 function readMarker(path: string): string | undefined {
@@ -47,8 +47,10 @@ function writeSourceFence(directory: string, marker: string, contents: string, p
   }
 }
 
-function sealText(identity: string, snapshotSha256: string) {
-  return JSON.stringify({ version: 1, kind: "offline-restore-seal", identity, snapshotSha256 }) + "\n";
+function sealText(origin: OfflineBackupOrigin, snapshotSha256: string) {
+  return JSON.stringify({ version: 1, kind: "offline-restore-seal", identity: origin.identity, snapshotSha256,
+    ...(origin.directoryIdentity ? { directoryIdentity: origin.directoryIdentity } : {}),
+  }) + "\n";
 }
 
 /** The caller owns the stopped source from snapshot capture through publication of this fence. */
@@ -56,13 +58,14 @@ export function sealLocalBackupSource(directory: string, origin: OfflineBackupOr
   const identity = backupDirectoryIdentity(directory), path = join(directory, "dispatcher.sqlite");
   const snapshot = copyStableDatabaseSnapshot(path, 2 * 1024 * 1024 * 1024);
   try {
-    if (!isDeepStrictEqual(origin, readQuiescentRestoreSource(snapshot.path, identity)) ||
+    const directoryIdentity = backupDirectoryIdentity(directory, false);
+    if (!isDeepStrictEqual(origin, readQuiescentRestoreSource(snapshot.path, identity, directoryIdentity)) ||
         identity !== backupDirectoryIdentity(directory)) throw Error("RESTORE_ACTIVATION_SOURCE_CHANGED");
-    writeSourceFence(directory, path + ".restore-pending", sealText(identity, snapshotSha256), undefined);
+    writeSourceFence(directory, path + ".restore-pending", sealText(origin, snapshotSha256), undefined);
   } finally { snapshot.close(); }
 }
 
-export function readQuiescentRestoreSource(path: string, identity: string) {
+export function readQuiescentRestoreSource(path: string, identity: string, directoryIdentity?: string) {
   let state: ReturnType<typeof inspectUpgradeSnapshot>;
   try { state = inspectUpgradeSnapshot(path); }
   catch (error) {
@@ -91,26 +94,30 @@ export function readQuiescentRestoreSource(path: string, identity: string) {
             AND json_extract(document_json,'$.draft.startMode')='dispatch') OR
           (kind='delivery-feedback' AND COALESCE(json_extract(document_json,'$.status'),'UNKNOWN') NOT IN ('SENT','OBSOLETE'))
           LIMIT 1`).get()) throw Error("RESTORE_SOURCE_NOT_QUIESCENT");
-    return { identity, mainSha256: state.mainSha256, walSha256: state.walSha256 };
+    return { identity, mainSha256: state.mainSha256, walSha256: state.walSha256, ...(directoryIdentity ? { directoryIdentity } : {}) };
   } finally { db.close(); }
 }
 
-/** Hands over a stopped database. The original data remains fenced and byte intact. */
+/** Transfers a durable source fence to one verified copy of the captured data. */
 export function activateOfflineRestore(input: {
-  sourceDirectory: string; targetDirectory: string; confirmed: boolean;
+  sourceDirectory: string; targetDirectory: string; confirmed: boolean; bundleDirectory?: string;
 }) {
   const source = realpathSync(input.sourceDirectory), target = realpathSync(input.targetDirectory);
   if (source === target || source.startsWith(target + sep) || target.startsWith(source + sep)) {
     throw Error("RESTORE_ACTIVATION_DIRECTORIES_OVERLAP");
   }
-  const sourceIdentity = backupDirectoryIdentity(source), targetIdentity = backupDirectoryIdentity(target);
+  const sourceDirectoryIdentity = backupDirectoryIdentity(source, false), targetIdentity = backupDirectoryIdentity(target);
+  let sourceIdentity: string | undefined;
+  const sourceArchive = input.bundleDirectory !== undefined;
   const [first, second] = [source, target].sort() as [string, string];
   const firstLock = acquireInstanceLock(first);
   try {
     const secondLock = acquireInstanceLock(second);
     try {
       const assertDirectories = () => {
-        if (sourceIdentity !== backupDirectoryIdentity(source) || targetIdentity !== backupDirectoryIdentity(target)) {
+        if (sourceDirectoryIdentity !== backupDirectoryIdentity(source, false) ||
+            (sourceIdentity !== undefined && sourceIdentity !== backupDirectoryIdentity(source)) ||
+            targetIdentity !== backupDirectoryIdentity(target)) {
           throw Error("RESTORE_REVIEW_SOURCE_CHANGED");
         }
       };
@@ -128,12 +135,20 @@ export function activateOfflineRestore(input: {
       let sourceSnapshot: ReturnType<typeof copyStableDatabaseSnapshot> | undefined;
       try {
         const plan = readOfflineRestoreHandover(targetSnapshot.path, targetIdentity);
-        if ((!plan.databaseApproved && targetMarkerBefore === undefined) || plan.origin.identity !== sourceIdentity) {
+        const allowFileLoss = sourceArchive && plan.origin.directoryIdentity !== undefined;
+        if (!allowFileLoss) {
+          if (!existsSync(sourcePath)) throw Error("RESTORE_ACTIVATION_ORIGINAL_DATABASE_MISSING");
+          sourceIdentity = backupDirectoryIdentity(source);
+        }
+        if ((!plan.databaseApproved && targetMarkerBefore === undefined) ||
+            (allowFileLoss ? plan.origin.directoryIdentity !== sourceDirectoryIdentity : plan.origin.identity !== sourceIdentity)) {
           throw Error("RESTORE_ACTIVATION_ORIGIN_MISMATCH");
         }
         const { snapshotSha256 } = plan;
-        const seal = sealText(sourceIdentity, snapshotSha256);
-        const fence = JSON.stringify({ version: 1, kind: "offline-restore-handover", targetIdentity, snapshotSha256 }) + "\n";
+        const seal = sealText(plan.origin, snapshotSha256);
+        const fence = JSON.stringify({ version: 1, kind: "offline-restore-handover", targetIdentity, snapshotSha256,
+          ...(plan.origin.directoryIdentity ? { directoryIdentity: plan.origin.directoryIdentity } : {}),
+        }) + "\n";
         const existingFence = readMarker(sourceMarker);
         if (existingFence === undefined) throw Error("RESTORE_ACTIVATION_SOURCE_UNFENCED");
         if (existingFence !== seal && existingFence !== fence) throw Error("RESTORE_SOURCE_ALREADY_FENCED");
@@ -142,15 +157,25 @@ export function activateOfflineRestore(input: {
           return { version: 1 as const, state: "already-activated" as const, snapshotSha256 };
         }
 
-        sourceSnapshot = copyStableDatabaseSnapshot(sourcePath, 2 * 1024 * 1024 * 1024);
-        if (!isDeepStrictEqual(plan.origin, readQuiescentRestoreSource(sourceSnapshot.path, sourceIdentity))) {
+        const archivePath = input.bundleDirectory === undefined ? undefined : join(realpathSync(input.bundleDirectory), "dispatcher.sqlite");
+        sourceSnapshot = copyStableDatabaseSnapshot(archivePath ?? sourcePath, 2 * 1024 * 1024 * 1024);
+        if (archivePath !== undefined) {
+          if (existsSync(sourceSnapshot.path + "-wal") || snapshotFileHash(sourceSnapshot.path) !== snapshotSha256) {
+            throw Error("RESTORE_ACTIVATION_ARCHIVE_MISMATCH");
+          }
+        } else if (sourceIdentity === undefined || !isDeepStrictEqual(plan.origin, readQuiescentRestoreSource(
+          sourceSnapshot.path, sourceIdentity, plan.origin.directoryIdentity === undefined ? undefined : sourceDirectoryIdentity,
+        ))) {
           throw Error("RESTORE_ACTIVATION_SOURCE_CHANGED");
         }
         const targetProof = identifyRestoreReconciliationTarget(target);
         assertDirectories();
         // A committed approval can be retried while the target is still
         // fenced. Verify its current contents, rather than an earlier copy.
-        verifyOfflineRestoreContents(plan.databaseApproved ? targetPath : targetSnapshot.path, sourceSnapshot.path, targetIdentity);
+        verifyOfflineRestoreContents(
+          plan.databaseApproved ? targetPath : targetSnapshot.path, sourceSnapshot.path, targetIdentity,
+          sourceArchive ? plan.origin : undefined,
+        );
         if (!input.confirmed) return { version: 1 as const, state: "ready" as const, snapshotSha256 };
         if (existingFence === seal) writeSourceFence(source, sourceMarker, fence, seal);
         else {
@@ -159,7 +184,7 @@ export function activateOfflineRestore(input: {
         }
         assertDirectories();
         if (!plan.databaseApproved) {
-          approveOfflineRestoreHandover(target, targetProof, targetIdentity, plan, sourceSnapshot.path);
+          approveOfflineRestoreHandover(target, targetProof, targetIdentity, plan, sourceSnapshot.path, sourceArchive);
         }
         assertDirectories();
         if (!isDeepStrictEqual(identifyRestoreReconciliationTarget(target), targetProof) ||

@@ -192,6 +192,10 @@ target and rechecks database equality in the transaction that records target
 approval and removes its SQLite barrier. It removes the target filesystem
 barrier last. An interrupted switch verifies the same source and target again.
 The source startup fence remains in force.
+The seal also binds the original directory and instance lock separately from
+the database file. With both still present, the exact sealed archive can supply
+the content proof if the original SQLite file is lost. Activation verifies the
+archived database digest and compares its schema and rows with the target.
 The restore review reads a private snapshot of a prepared target and reports
 identity and state for saved execution and external operations. Both restore
 barriers remain in force. These records do not settle effects after the backup.

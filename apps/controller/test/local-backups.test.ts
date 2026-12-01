@@ -121,7 +121,7 @@ describe("offline database backup and restore preparation",()=>{
   // Model a crash after assigning the source fence, then after committing
   // the target approval, without exposing the target to a regular opener.
   writeFileSync(source+".restore-pending",JSON.stringify({version:1,kind:"offline-restore-handover",
-   targetIdentity,snapshotSha256:sealed.manifest.sha256})+"\n");
+   targetIdentity,snapshotSha256:sealed.manifest.sha256,directoryIdentity:backupDirectoryIdentity(realpathSync(directory),false)})+"\n");
   expect(activateOfflineRestore({...args,confirmed:false})).toMatchObject({state:"ready"});
   const sourceLock=acquireInstanceLock(directory),targetLock=acquireInstanceLock(target);
   const snapshot=copyStableDatabaseSnapshot(source);
@@ -148,6 +148,51 @@ describe("offline database backup and restore preparation",()=>{
    .rejects.toThrow("RESTORE_EXTERNAL_ROUTING_REQUIRES_RECONCILIATION");
   expect(existsSync(source+".restore-pending")).toBe(false);
   expect(existsSync(bundle)).toBe(false);
+ });
+ it("starts a prepared restore from its sealed archive after the original SQLite file is lost",async()=>{
+  const directory=root(), source=join(directory,"dispatcher.sqlite"), marker=source+".restore-pending";
+  const bundle=join(root(),"bundle"), otherBundle=join(root(),"another-bundle"), target=join(root(),"target");
+  const database=new DispatcherDatabase(source);
+  try{database.writeCanonicalTask("retained-task",0,{id:"retained-task",revision:1,state:"BACKLOG"},new Date().toISOString());}
+  finally{database.close();}
+  await createLocalDatabaseBackup(directory,otherBundle);
+  await createLocalDatabaseBackup(directory,bundle,{sealForRestore:true,confirmed:true});
+  restoreLocalDatabase(bundle,target,{execute:true,confirmed:true});
+  const savedMarker=readFileSync(marker);
+  renameSync(source,join(directory,"discarded-fixture.sqlite"));
+  const args={sourceDirectory:directory,targetDirectory:target,confirmed:true,bundleDirectory:bundle};
+  expect(()=>activateOfflineRestore({...args,bundleDirectory:otherBundle})).toThrow("RESTORE_ACTIVATION_ARCHIVE_MISMATCH");
+  expect(readFileSync(marker)).toEqual(savedMarker);
+  const missingMarker=marker+".temporarily-moved";
+  renameSync(marker,missingMarker);
+  try{expect(()=>activateOfflineRestore(args)).toThrow("RESTORE_ACTIVATION_SOURCE_UNFENCED");}
+  finally{renameSync(missingMarker,marker);}
+  const targetPath=join(target,"dispatcher.sqlite"), writer=new DatabaseSync(targetPath);
+  let originalDocument:string;
+  try{
+   writer.function("dispatcher_writer_protocol",{deterministic:true},()=>databaseWriterProtocol(writer));
+   originalDocument=String(writer.prepare("SELECT document_json FROM entities WHERE kind='database-restore-barrier'").get()?.document_json);
+   writer.prepare(`UPDATE entities SET document_json=json_set(document_json,'$.offlineOrigin.mainSha256',?)
+     WHERE kind='database-restore-barrier'`).run("e".repeat(64));
+  }finally{writer.close();}
+  expect(()=>activateOfflineRestore(args)).toThrow("RESTORE_ACTIVATION_ARCHIVE_MISMATCH");
+  expect(readFileSync(marker)).toEqual(savedMarker);
+  const repair=new DatabaseSync(targetPath);
+  try{
+   repair.function("dispatcher_writer_protocol",{deterministic:true},()=>databaseWriterProtocol(repair));
+   repair.prepare("UPDATE entities SET document_json=? WHERE kind='database-restore-barrier'").run(originalDocument);
+  }finally{repair.close();}
+  const cli=fileURLToPath(new URL("../src/cli.ts",import.meta.url));
+  const result=spawnSync(process.execPath,["--import","tsx",cli,"restore","--activate","--bundle",bundle,
+   "--source-data-dir",directory,"--target-data-dir",target,"--confirm"],{timeout:5000});
+  expect(result.status,result.stderr.toString()).toBe(0);
+  expect(JSON.parse(result.stdout.toString())).toMatchObject({state:"activated"});
+  expect(existsSync(source)).toBe(false);
+  expect(()=>new DispatcherDatabase(source)).toThrow("RESTORE_RECONCILIATION_REQUIRED");
+  const restored=new DispatcherDatabase(targetPath);
+  try{expect(restored.getCanonicalTask("retained-task")).toMatchObject({revision:1,document:{state:"BACKLOG"}});}
+  finally{restored.close();}
+  expect(activateOfflineRestore(args)).toMatchObject({state:"already-activated"});
  });
 });
 

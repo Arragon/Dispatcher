@@ -12,7 +12,7 @@ export interface BackupInventory {tasks:number;runs:number;sessions:number;evide
 export interface DispatcherBackupManifest {version:1;databaseFile:"dispatcher.sqlite";capturedAt:string;schemaVersion:number;bytes:number;sha256:string;inventory:BackupInventory;}
 export interface DatabaseInspection {schemaVersion:number;integrity:boolean;inventory:BackupInventory;reconciliationRequired:boolean;}
 export interface DispatcherRestorePlan {version:1;applied:boolean;schemaVersion:number;snapshotSha256:string;inventory:BackupInventory;reconciliationRequired:true;}
-export interface OfflineBackupOrigin { identity:string;mainSha256:string;walSha256:string|null }
+export interface OfflineBackupOrigin { identity:string;mainSha256:string;walSha256:string|null;directoryIdentity?:string }
 const RESTORE_ACTIVATION_KIND = "database-restore-activation";
 export const RESTORE_PREPARED_MARKER = '{"version":1}\n';
 const MAX_DATABASE_BYTES=2*1024*1024*1024;
@@ -133,10 +133,11 @@ function object(value: unknown): Record<string, unknown> {
 }
 
 function offlineBackupOrigin(value: unknown): OfflineBackupOrigin | undefined {
-  const { identity, mainSha256, walSha256 } = object(value);
+  const { identity, mainSha256, walSha256, directoryIdentity } = object(value);
   const digest = (part: unknown): part is string => typeof part === "string" && /^[a-f0-9]{64}$/.test(part);
-  if (digest(identity) && digest(mainSha256) && (walSha256 === null || digest(walSha256))) {
-    return { identity, mainSha256, walSha256 };
+  if (digest(identity) && digest(mainSha256) && (walSha256 === null || digest(walSha256)) &&
+      (directoryIdentity === undefined || digest(directoryIdentity))) {
+    return { identity, mainSha256, walSha256, ...(directoryIdentity ? { directoryIdentity } : {}) };
   }
 }
 
@@ -176,8 +177,17 @@ export function readOfflineRestoreHandover(path: string, targetIdentity: string)
 }
 
 /** Compares the whole database against the frozen source, excluding the two target-local records. */
-function assertOfflineRestoreContents(db: DatabaseSync, sourcePath: string, targetIdentity: string) {
+function assertOfflineRestoreContents(db: DatabaseSync, sourcePath: string, targetIdentity: string, archiveOrigin?: OfflineBackupOrigin) {
   db.prepare("ATTACH DATABASE ? AS restore_source").run(sourcePath);
+  if (archiveOrigin) {
+    const row = db.prepare(`SELECT CASE WHEN length(CAST(document_json AS BLOB))<=4096 THEN document_json END AS document
+      FROM restore_source.entities WHERE kind=? AND id='active'`).get(DATABASE_ARCHIVE_KIND);
+    let origin: OfflineBackupOrigin | undefined;
+    try {
+      if (typeof row?.document === "string") origin = offlineBackupOrigin(object(JSON.parse(row.document)).offlineOrigin);
+    } catch { fail("RESTORE_ACTIVATION_ARCHIVE_MISMATCH"); }
+    if (!isDeepStrictEqual(origin, archiveOrigin)) fail("RESTORE_ACTIVATION_ARCHIVE_MISMATCH");
+  }
   const schema = "SELECT type,name,tbl_name,sql FROM";
   const mainSchema = `${schema} main.sqlite_schema`, sourceSchema = `${schema} restore_source.sqlite_schema`;
   const differs = (a: string, b: string, ...args: string[]) =>
@@ -187,22 +197,25 @@ function assertOfflineRestoreContents(db: DatabaseSync, sourcePath: string, targ
   }
   for (const { name } of db.prepare("SELECT name FROM main.sqlite_schema WHERE type='table'").all()) {
     if (typeof name !== "string" || !/^[a-z_][a-z0-9_]*$/.test(name)) fail("RESTORE_ACTIVATION_TARGET_CHANGED");
-    const main = `SELECT * FROM main."${name}"`, source = `SELECT * FROM restore_source."${name}"`;
+    const main = `SELECT * FROM main."${name}"`;
     const where = name === "entities" ? " WHERE NOT ((kind=? AND id='active') OR (kind=? AND id=?))" : "";
     const filter = where ? [RESTORE_BARRIER_KIND, RESTORE_ACTIVATION_KIND, targetIdentity] : [];
+    const archiveFilter = name === "entities" && archiveOrigin ? [DATABASE_ARCHIVE_KIND] : [];
+    const source = `SELECT * FROM restore_source."${name}"${archiveFilter.length ? " WHERE NOT (kind=? AND id='active')" : ""}`;
     // Compare counts as well as the set of rows. All operational tables have
     // a unique row key, and the SQLite schema above is also part of the proof.
-    if (differs(main + where, source, ...filter) || differs(source, main + where, ...filter) ||
+    if (differs(main + where, source, ...filter, ...archiveFilter) ||
+        differs(source, main + where, ...archiveFilter, ...filter) ||
         db.prepare(`SELECT (SELECT COUNT(*) FROM (${main + where})) <> (SELECT COUNT(*) FROM (${source})) AS differs`)
-          .get(...filter)?.differs !== 0) fail("RESTORE_ACTIVATION_TARGET_CHANGED");
+          .get(...filter, ...archiveFilter)?.differs !== 0) fail("RESTORE_ACTIVATION_TARGET_CHANGED");
   }
 }
 
-export function verifyOfflineRestoreContents(path: string, sourcePath: string, targetIdentity: string) {
+export function verifyOfflineRestoreContents(path: string, sourcePath: string, targetIdentity: string, archiveOrigin?: OfflineBackupOrigin) {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     db.exec("BEGIN");
-    assertOfflineRestoreContents(db, sourcePath, targetIdentity);
+    assertOfflineRestoreContents(db, sourcePath, targetIdentity, archiveOrigin);
   } finally { db.close(); }
 }
 
@@ -519,7 +532,7 @@ export function recordRestoreLinearComment(
 /** The source's startup fence must already be durable. The target file marker remains in place. */
 export function approveOfflineRestoreHandover(
   directory: string, target: ReturnType<typeof identifyRestoreReconciliationTarget>,
-  targetIdentity: string, handover: ReturnType<typeof readOfflineRestoreHandover>, sourcePath: string,
+  targetIdentity: string, handover: ReturnType<typeof readOfflineRestoreHandover>, sourcePath: string, sourceArchive = false,
 ) {
   writePreparedRestore(directory, target, (db, snapshotSha256) => {
     const row = db.prepare(`SELECT json_extract(document_json,'$.offlineOrigin') AS origin
@@ -528,7 +541,7 @@ export function approveOfflineRestoreHandover(
     if (!origin || snapshotSha256 !== handover.snapshotSha256 || !isDeepStrictEqual(origin, handover.origin)) {
       fail("RESTORE_REVIEW_SOURCE_CHANGED");
     }
-    assertOfflineRestoreContents(db, sourcePath, targetIdentity);
+    assertOfflineRestoreContents(db, sourcePath, targetIdentity, sourceArchive ? handover.origin : undefined);
     db.prepare("INSERT INTO entities(kind,id,document_json,updated_at) VALUES (?,?,?,?)")
       .run(RESTORE_ACTIVATION_KIND, targetIdentity, JSON.stringify({ version: 1, origin, snapshotSha256 }), new Date().toISOString());
     db.prepare("DELETE FROM entities WHERE kind=? AND id='active'").run(RESTORE_BARRIER_KIND);

@@ -321,8 +321,21 @@ the seal to that copy and enables only that directory. If interrupted, repeat
 the confirmation with the same paths. Keep the original directory and its
 startup seal. The command preserves the original SQLite data and leaves starting
 the restored Controller explicit. Credentials and native files require their
-own recovery. Ordinary and online backups lack the seal required by this path,
-as do backups whose original data directory is lost or changed.
+own recovery.
+
+If the original SQLite file is missing or damaged, keep its directory,
+instance lock file and startup seal. Pass the exact sealed bundle to activation.
+Backups created before the seal recorded directory identity still require the
+original database file identity.
+
+```bash
+pnpm dispatcher -- restore --activate --source-data-dir /absolute/original --target-data-dir /absolute/restored --bundle /absolute/handover-bundle --confirm
+```
+
+Use the same command without `--confirm` for a preview. This path checks the
+bundle against the digest recorded in the seal and compares the entire prepared
+database with the archive. Recoveries from ordinary or online backups, or after
+loss of the original directory or its seal, require separate reconciliation.
 
 Use `restore --review` after preparing the copy. It lists saved runs, pending
 and failed notifications, native bindings and unresolved commands, and

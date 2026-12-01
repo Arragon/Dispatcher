@@ -217,12 +217,15 @@ async function main(): Promise<void> {
     const githubReview = args.includes("--github-run"), linearReview = args.includes("--linear-outbox");
     if (args.includes("--activate")) {
       const source = flag(args, "--source-data-dir");
+      const bundle = flag(args, "--bundle");
       if (!source || source.startsWith("--") || !target || target.startsWith("--") || githubReview || linearReview ||
-          ["--bundle", "--review", "--reconcile", "--execute", "--credential-ref"].some(value => args.includes(value))) {
-        throw Error("Use restore --activate --source-data-dir <stopped-source> --target-data-dir <prepared-directory> [--confirm]");
+          (args.includes("--bundle") && (!bundle || bundle.startsWith("--"))) ||
+          ["--review", "--reconcile", "--execute", "--credential-ref"].some(value => args.includes(value))) {
+        throw Error("Use restore --activate --source-data-dir <stopped-source> --target-data-dir <prepared-directory> [--bundle <sealed-bundle>] [--confirm]");
       }
       console.log(JSON.stringify(activateOfflineRestore({
         sourceDirectory: source, targetDirectory: target, confirmed: args.includes("--confirm"),
+        ...(bundle ? { bundleDirectory: bundle } : {}),
       }), null, 2));
       return;
     }

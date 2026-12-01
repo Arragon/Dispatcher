@@ -8,7 +8,7 @@ function present(path:string):boolean {
   try{lstatSync(path);return true;}catch(error){if(error&&typeof error==="object"&&"code" in error&&error.code==="ENOENT")return false;throw error;}
 }
 
-export function backupDirectoryIdentity(directory: string) {
+export function backupDirectoryIdentity(directory: string, includeDatabase = true) {
   const identify = (path: string, isDirectory: boolean) => {
     const stat = lstatSync(path, { bigint: true });
     if ((isDirectory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n) ||
@@ -18,7 +18,8 @@ export function backupDirectoryIdentity(directory: string) {
     return [stat.dev.toString(), stat.ino.toString()];
   };
   return createHash("sha256").update(JSON.stringify([directory, identify(directory, true),
-    identify(join(directory, "dispatcher.sqlite"), false), identify(join(directory, INSTANCE_LOCK_FILE), false),
+    ...(includeDatabase ? [identify(join(directory, "dispatcher.sqlite"), false)] : []),
+    identify(join(directory, INSTANCE_LOCK_FILE), false),
   ])).digest("hex");
 }
 

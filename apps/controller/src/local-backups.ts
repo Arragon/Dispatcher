@@ -29,7 +29,7 @@ export async function createLocalDatabaseBackup(
     const snapshot=copyStableDatabaseSnapshot(ownedSource,2*1024*1024*1024);
     try{
       if (!identity) return await archive(snapshot.path);
-      const origin = readQuiescentRestoreSource(snapshot.path, identity);
+      const origin = readQuiescentRestoreSource(snapshot.path, identity, backupDirectoryIdentity(ownership.dataDirectory, false));
       const result = await archive(snapshot.path, origin);
       sealLocalBackupSource(ownership.dataDirectory, origin, result.manifest.sha256);
       return { ...result, sourceSealed: true as const };
