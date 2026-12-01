@@ -207,7 +207,11 @@ outcomes remain guarded across restart and appear in the restore review.
 The owner can reconcile an uncertain live post by reading its original Slack
 conversation with the configured bot credential. A matching bot identity,
 message marker, thread and content hash settle only the same saved attempt.
-The reconciliation does not change task or run state.
+Prepared restore copies use that same provider lookup. The offline check
+reconstructs the saved connector fingerprint and credential epochs.
+Confirmed receipts and matching queued Run notifications are recorded in
+one transaction after rechecking the prepared copy. Task and Run state and
+both startup protections stay intact.
 The inbox binds accepted Slack events to their original endpoint and credential
 context before processing. A replacement connector cannot inherit queued
 messages from a different route.

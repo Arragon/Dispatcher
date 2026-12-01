@@ -102,7 +102,10 @@ export function readRestoreReview(path: string) {
       slackPosts: rows(`
         SELECT substr(id, 1, 513) AS id,
           substr(json_extract(document_json,'$.connectorId'),1,513) AS connectorId,
-          substr(json_extract(document_json,'$.state'),1,513) AS state
+          substr(json_extract(document_json,'$.state'),1,513) AS state,
+          substr(json_extract(document_json,'$.channel'),1,513) AS channel,
+          substr(json_extract(document_json,'$.threadId'),1,513) AS threadId,
+          substr(updated_at,1,513) AS attemptedAt
         FROM entities WHERE kind='slack-post'
           AND COALESCE(json_extract(document_json,'$.state'),'UNKNOWN')<>'SENT' ORDER BY id
       `),
@@ -524,6 +527,106 @@ function writePreparedRestore<T>(
   } finally {
     db.close();
   }
+}
+
+function restoreSlackPost(db: DatabaseSync, snapshotSha256: string, postId: string) {
+  const invalid = "RESTORE_SLACK_IDENTITY_UNCONFIRMED";
+  if (!/^[a-f0-9]{64}$/.test(postId)) fail(invalid);
+  const readObject = (value: unknown) => {
+    if (typeof value !== "string") fail(invalid);
+    try { return object(JSON.parse(value)); }
+    catch (cause) { throw Error(invalid, { cause }); }
+  };
+  const readEntity = (kind: string, id: string) => db.prepare(`
+    SELECT CASE WHEN length(CAST(document_json AS BLOB))<=1048576 THEN document_json END AS document
+    FROM entities WHERE kind=? AND id=?
+  `).get(kind, id);
+  const post = readObject(readEntity("slack-post", postId)?.document);
+  const { connectorId, attemptId, channel, threadId, routeHash, requestHash, state, messageId } = post;
+  if (post.version !== 1 || post.id !== postId || typeof connectorId !== "string" || !connectorId ||
+      typeof attemptId !== "string" || !/^[a-f0-9-]{36}$/.test(attemptId) ||
+      typeof channel !== "string" || !/^[CGD][A-Z0-9]{1,63}$/.test(channel) ||
+      (threadId !== undefined && (typeof threadId !== "string" || !/^[0-9]{1,20}\.[0-9]{1,12}$/.test(threadId))) ||
+      typeof routeHash !== "string" || typeof requestHash !== "string" ||
+      ![routeHash, requestHash].every(digest => /^[a-f0-9]{64}$/.test(digest)) ||
+      !(state === "SENDING" || state === "SENT" && typeof messageId === "string" && /^[0-9]{1,20}\.[0-9]{1,12}$/.test(messageId))) fail(invalid);
+
+  const config = readObject(db.prepare(`
+    SELECT CASE WHEN length(CAST(document_json AS BLOB))<=1048576 THEN document_json END AS document
+    FROM config_state WHERE singleton=1
+  `).get()?.document);
+  const matches = Array.isArray(config.connectors) ? config.connectors.map(object).filter(entry => entry.id === connectorId) : [];
+  const connector = matches[0], settings = object(connector?.settings);
+  const botTokenRef = connector?.credentialRef, signingSecretRef = settings.signingSecretRef;
+  if (matches.length !== 1 || connector?.definitionId !== "messaging.slack" || connector.kind !== "messaging" ||
+      connector.enabled !== true || typeof botTokenRef !== "string" || typeof signingSecretRef !== "string" ||
+      (settings.apiBase !== undefined && settings.apiBase !== "https://slack.com/api")) fail("RESTORE_SLACK_ROUTE_UNCONFIRMED");
+
+  const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+  const epochs = Object.fromEntries([botTokenRef, signingSecretRef].map(reference => {
+    const key = sha256(JSON.stringify(reference)), row = readEntity("credential-context", key);
+    const epoch = row ? readObject(row.document).epoch : undefined;
+    if (row && typeof epoch !== "string") fail("RESTORE_SLACK_ROUTE_UNCONFIRMED");
+    return [key, typeof epoch === "string" ? epoch : null];
+  }));
+
+  // A feedback notice owns exactly one post key. Inbox workflows can post
+  // several replies, so a text receipt alone cannot settle an inbox record.
+  db.function("restore_slack_post_id", { deterministic: true }, id => sha256("slack.chat.postMessage\n" + String(id)));
+  const records = db.prepare(`
+    SELECT id FROM entities WHERE kind='delivery-feedback' AND restore_slack_post_id(id)=? LIMIT 2
+  `).all(postId);
+  if (records.length > 1) fail(invalid);
+  const feedbackId = records[0]?.id;
+  const feedback = typeof feedbackId === "string" ? readObject(readEntity("delivery-feedback", feedbackId)?.document) : undefined;
+  if (feedback && (feedback.id !== feedbackId || feedback.version !== 1 || typeof feedback.body !== "string")) fail(invalid);
+  return { snapshotSha256, connectorId, attemptId, routeHash, botTokenRef, signingSecretRef, epochs, post,
+    identity: { id: postId, channel, ...(threadId ? { threadId } : {}), requestHash },
+    state, messageId: typeof messageId === "string" ? messageId : undefined, feedback };
+}
+
+export function readRestoreSlackPost(path: string, postId: string) {
+  return withPreparedRestore(path, (db, _schemaVersion, snapshotSha256) => restoreSlackPost(db, snapshotSha256, postId));
+}
+
+export function recordRestoreSlackPost(
+  directory: string, target: ReturnType<typeof identifyRestoreReconciliationTarget>,
+  expected: ReturnType<typeof readRestoreSlackPost>, messageId: string, observedAt: string,
+) {
+  return writePreparedRestore(directory, target, (db, snapshotSha256) => {
+    const actual = restoreSlackPost(db, snapshotSha256, expected.identity.id);
+    if (actual.state !== "SENDING" || !isDeepStrictEqual(actual, expected)) fail("RESTORE_REVIEW_SOURCE_CHANGED");
+    if (!/^[0-9]{1,20}\.[0-9]{1,12}$/.test(messageId)) fail("RESTORE_SLACK_IDENTITY_UNCONFIRMED");
+    const { identity, connectorId, feedback } = actual;
+    const update = db.prepare("UPDATE entities SET document_json=?, updated_at=? WHERE kind=? AND id=?");
+    update.run(JSON.stringify({ ...actual.post, state: "SENT", messageId }), observedAt, "slack-post", identity.id);
+    let settledFeedbackId: string | undefined;
+    if (feedback && (feedback.status === "PENDING" || feedback.status === "NEEDS_REVIEW")) {
+      const text = identity.threadId ? feedback.body : "*Delivery status*\n" + String(feedback.body);
+      const body = { channel: identity.channel, text, ...(identity.threadId ? { thread_ts: identity.threadId } : {}) };
+      if (createHash("sha256").update(JSON.stringify(body)).digest("hex") === identity.requestHash) {
+        settledFeedbackId = String(feedback.id);
+        const recovery = object(feedback.resourceRecovery);
+        if (feedback.resourceRecovery !== undefined) {
+          if (typeof recovery.recoveryId !== "string" || settledFeedbackId !== recovery.recoveryId + ":thread" ||
+              !identity.threadId) fail("RESTORE_SLACK_FEEDBACK_UNCONFIRMED");
+          const existing = db.prepare("SELECT document_json AS document FROM entities WHERE kind=? AND id=?")
+            .get("resource-recovery-notification", recovery.recoveryId);
+          if (existing) {
+            const receipt = object(JSON.parse(String(existing.document)));
+            if (receipt.idempotencyKey !== recovery.recoveryId || receipt.externalMessageId !== messageId ||
+                receipt.threadId !== identity.threadId) fail("RESTORE_SLACK_FEEDBACK_UNCONFIRMED");
+          } else {
+            const receipt = { idempotencyKey: recovery.recoveryId, externalMessageId: messageId, threadId: identity.threadId, sentAt: observedAt };
+            db.prepare("INSERT INTO entities(kind,id,document_json,updated_at) VALUES (?,?,?,?)")
+              .run("resource-recovery-notification", recovery.recoveryId, JSON.stringify(receipt), observedAt);
+          }
+        }
+        update.run(JSON.stringify({ ...feedback, status: "SENT" }), observedAt, "delivery-feedback", settledFeedbackId);
+      }
+    }
+    return { snapshotSha256, postId: identity.id, connectorId, messageId, ...(settledFeedbackId ? { settledFeedbackId } : {}) };
+  });
 }
 
 export function recordRestoreLinearComment(

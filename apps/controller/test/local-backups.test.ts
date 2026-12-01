@@ -6,15 +6,18 @@ import {join} from "node:path";
 import {DatabaseSync} from "node:sqlite";
 import {fileURLToPath} from "node:url";
 import {afterEach,describe,expect,it} from "vitest";
-import {DeliveryService,FakeScmConnector,ConnectorError,pullRequestIntent} from "@dispatcher/integrations";
+import {DeliveryService,FakeScmConnector,ConnectorError,pullRequestIntent,SlackMessagingConnector,SlackPostJournal} from "@dispatcher/integrations";
 import type {Run,VerificationEvidence} from "@dispatcher/domain";
 import {DispatcherDatabase,migrations,inspectDispatcherDatabase,acquireInstanceLock,databaseWriterProtocol,
   approveOfflineRestoreHandover,identifyRestoreReconciliationTarget,readOfflineRestoreHandover} from "@dispatcher/persistence";
 import {backupDirectoryIdentity,copyStableDatabaseSnapshot} from "../src/database-snapshot.js";
-import {createLocalDatabaseBackup,restoreLocalDatabase} from "../src/local-backups.js";
+import {createLocalDatabaseBackup,restoreLocalDatabase,reviewLocalRestore} from "../src/local-backups.js";
 import {activateOfflineRestore} from "../src/restore-activation.js";
 import {observeRestoredGitHubPullRequest,reconcileRestoredGitHubPullRequest} from "../src/restore-github.js";
 import {observeRestoredLinearComment,reconcileRestoredLinearComment} from "../src/restore-linear.js";
+import {observeRestoredSlackPost,reconcileRestoredSlackPost} from "../src/restore-slack.js";
+import {CredentialContext} from "../src/credential-context.js";
+import {contentHash} from "../src/task-publications.js";
 
 const roots:string[]=[];function root(){const value=mkdtempSync(join(tmpdir(),"dispatcher-local-backup-"));roots.push(value);return value;}
 afterEach(()=>{for(const path of roots.splice(0))rmSync(path,{recursive:true,force:true});});
@@ -197,6 +200,120 @@ describe("offline database backup and restore preparation",()=>{
 });
 
 describe("restore review", () => {
+  it("records a confirmed Slack post and its matching queued notice in a prepared copy", async () => {
+    const directory = root(), bundle = join(root(), "bundle"), restored = join(root(), "restored");
+    const source = join(directory, "dispatcher.sqlite"), database = join(restored, "dispatcher.sqlite");
+    const db = new DispatcherDatabase(source);
+    const connectorId = "slack", botTokenRef = "secret://slack/bot", signingSecretRef = "secret://slack/signing";
+    const messageId = "1727006400.000123", threadId = "1727006300.001000", channel = "C123";
+    const body = "Resource recovered for private Run 1.", recoveryId = "resource-recovery:run-1:1", noticeId = recoveryId + ":thread";
+    const now = new Date().toISOString();
+    let payload: Record<string, unknown> = {};
+    try {
+      db.writeConfigState(0, { schemaVersion: 1, updatedAt: now, document: { connectors: [{
+        id: connectorId, definitionId: "messaging.slack", kind: "messaging", enabled: true,
+        credentialRef: botTokenRef, settings: { signingSecretRef },
+      }] } });
+      const credentials = new CredentialContext(db);
+      await credentials.change(botTokenRef, async () => {});
+      const route = { apiBase: "https://slack.com/api", botTokenRef, signingSecretRef };
+      const adapter = new SlackMessagingConnector({
+        instance: { id: connectorId, definitionId: "messaging.slack", kind: "messaging", displayName: "Slack",
+          enabled: true, health: "HEALTHY", revision: 1, updatedAt: now },
+        botTokenRef, signingSecretRef, resolveSecret: async () => "fixture-token",
+        postJournal: new SlackPostJournal(db),
+        postContext: () => contentHash({ route, credentials: credentials.fingerprint(route) }),
+        fetch: async (_url, request) => {
+          payload = JSON.parse(String(request?.body));
+          throw Error("The fixture provider accepted the post and lost the response");
+        },
+      });
+      db.saveEntity("delivery-feedback", noticeId, {
+        id: noticeId, version: 1, runId: "run-1", generation: 1, status: "NEEDS_REVIEW", body,
+        resourceRecovery: { recoveryId },
+      });
+      await expect(adapter.reply({ channel, threadId, text: body }, noticeId)).rejects.toThrow("outcome is unknown");
+    } finally {
+      db.close();
+    }
+    const archive = await createLocalDatabaseBackup(directory, bundle);
+    restoreLocalDatabase(bundle, restored, { execute: true, confirmed: true });
+    const originalHash = hash(source), before = hash(database), markerBefore = hash(database + ".restore-pending");
+    const postId = (payload.metadata as { event_payload: { dispatch_id: string } }).event_payload.dispatch_id;
+    expect(reviewLocalRestore(restored).slackPosts).toEqual([expect.objectContaining({
+      id: postId, connectorId, channel, threadId, state: "SENDING", attemptedAt: expect.any(String),
+    })]);
+    let matches = true, reads = 0;
+    const input = {
+      targetDirectory: restored, postId, messageId, credentialRef: botTokenRef,
+      resolveSecret: async (reference: string) => { expect(reference).toBe(botTokenRef); return "fixture-token"; },
+      fetch: async (url: string | URL | Request, request?: RequestInit) => {
+        const address = new URL(String(url));
+        expect(address.origin).toBe("https://slack.com");
+        if (address.pathname === "/api/auth.test") return Response.json({ ok: true, bot_id: "B123" });
+        expect(address.pathname).toBe("/api/conversations.replies");
+        expect(request?.method).toBe("GET");
+        expect(address.searchParams.get("channel")).toBe(channel);
+        expect(address.searchParams.get("ts")).toBe(threadId);
+        reads += 1;
+        return Response.json({ ok: true, messages: matches
+          ? [{ ...payload, type: "message", bot_id: "B123", ts: messageId }]
+          : [] });
+      },
+    };
+    const preview = await observeRestoredSlackPost(input);
+    expect(preview).toMatchObject({ postId, snapshotSha256: archive.manifest.sha256,
+      activation: "blocked", observation: { state: "matched", messageId } });
+    expect(JSON.stringify(preview)).not.toContain(body);
+    await expect(observeRestoredSlackPost({ ...input, credentialRef: "secret://slack/wrong" }))
+      .rejects.toThrow("RESTORE_SLACK_ROUTE_UNCONFIRMED");
+    await expect(reconcileRestoredSlackPost({ ...input, confirmed: false })).rejects.toThrow("RESTORE_CONFIRMATION_REQUIRED");
+    matches = false;
+    expect(await reconcileRestoredSlackPost({ ...input, confirmed: true })).toEqual({ state: "unconfirmed", activation: "blocked" });
+    expect(hash(database)).toBe(before);
+    matches = true;
+
+    const mutate = (status: string) => {
+      const writer = new DatabaseSync(database);
+      try {
+        writer.function("dispatcher_writer_protocol", { deterministic: true }, () => databaseWriterProtocol(writer));
+        writer.prepare("UPDATE entities SET document_json=json_set(document_json,'$.status',?) WHERE kind='delivery-feedback' AND id=?")
+          .run(status, noticeId);
+      } finally {
+        writer.close();
+      }
+    };
+    await expect(reconcileRestoredSlackPost({ ...input, confirmed: true, fetch: async (url, request) => {
+      if (String(url).includes("conversations.replies")) mutate("OBSOLETE");
+      return input.fetch(url, request);
+    } })).rejects.toThrow("RESTORE_REVIEW_SOURCE_CHANGED");
+    mutate("NEEDS_REVIEW");
+
+    const result = await reconcileRestoredSlackPost({ ...input, confirmed: true });
+    expect(result).toMatchObject({ state: "recorded", activation: "blocked",
+      receipt: { messageId, postId, connectorId, settledFeedbackId: noticeId } });
+    expect(JSON.stringify(result)).not.toContain(body);
+    const copy = new DatabaseSync(database, { readOnly: true });
+    try {
+      expect(copy.prepare("SELECT json_extract(document_json,'$.status') AS status FROM entities WHERE kind='delivery-feedback' AND id=?")
+        .get(noticeId)).toEqual({ status: "SENT" });
+      expect(copy.prepare("SELECT json_extract(document_json,'$.externalMessageId') AS messageId FROM entities WHERE kind='resource-recovery-notification' AND id=?")
+        .get(recoveryId)).toEqual({ messageId });
+    } finally { copy.close(); }
+    expect(hash(source)).toBe(originalHash);
+    expect(hash(database + ".restore-pending")).toBe(markerBefore);
+    expect(inspectDispatcherDatabase(database).reconciliationRequired).toBe(true);
+    expect(reviewLocalRestore(restored)).toMatchObject({ slackPosts: [], runNotifications: [], activation: "blocked" });
+
+    const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const repeat = spawnSync(process.execPath, ["--import", "tsx", cli, "restore", "--reconcile",
+      "--target-data-dir", restored, "--slack-post", postId, "--slack-message", messageId,
+      "--credential-ref", botTokenRef, "--confirm"], { timeout: 5000 });
+    expect(repeat.status, repeat.stderr.toString()).toBe(0);
+    expect(JSON.parse(repeat.stdout.toString())).toEqual({ state: "already-recorded", messageId, activation: "blocked" });
+    expect(reads).toBe(4);
+  });
+
   it("observes a unique intact Linear comment across pages and holds ambiguous notifications", async () => {
     const directory = root(), bundle = join(root(), "bundle"), restored = join(root(), "restored");
     const db = new DispatcherDatabase(join(directory, "dispatcher.sqlite"));

@@ -364,8 +364,27 @@ thread, `dispatcher_message` marker and saved content hash before recording the
 receipt. A changed configuration, edited message or insufficient access leaves
 the delivery unconfirmed. A recorded receipt can be reused when retrying the
 related dispatch from the Dashboard dead-letter queue. The lookup itself sends
-no message and restarts no Run. `restore --review` lists pending posts in a
-prepared copy. Message text and credentials are excluded from both reports.
+no message and restarts no Run. Message text and credentials are excluded
+from the report.
+
+For a prepared restore copy, `restore --review` lists the pending posts,
+including the original Slack channel, thread and approximate send time.
+Check the existing Slack message using that copy.
+
+```bash
+pnpm dispatcher -- restore --review --target-data-dir /absolute/restored \
+  --slack-post <post-id> --slack-message 1727006400.000123 \
+  --credential-ref secret://slack/bot --data-dir /absolute/secret-store-data
+```
+
+Use the original bot credential reference from the saved connector. To
+record a confirmed match, replace `--review` with `--reconcile --confirm`.
+The command locks the copy and checks that the saved post and configuration
+still match. It also records delivery for a queued Run notice with the same
+key and content. Both startup protections stay in place. The original
+installation, backup archive and Slack conversation are read-only for this
+operation.
+
 When a resource probe resumes a Run, the original Slack thread notification
 is queued with the recovery. A Slack limit delays the notification and its
 retry survives Controller restart. If the thread's connector changes, the

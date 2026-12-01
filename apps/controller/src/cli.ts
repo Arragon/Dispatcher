@@ -26,6 +26,7 @@ import {createLocalDatabaseBackup,restoreLocalDatabase,reviewLocalRestore} from 
 import {observeRestoredGitHubPullRequest,reconcileRestoredGitHubPullRequest} from "./restore-github.js";
 import {activateOfflineRestore} from "./restore-activation.js";
 import {observeRestoredLinearComment,reconcileRestoredLinearComment} from "./restore-linear.js";
+import {observeRestoredSlackPost,reconcileRestoredSlackPost} from "./restore-slack.js";
 import {assertControllerReleaseBinding,bindControllerRelease,SERVICE_RELEASE_ADMISSION_VERSION} from "./release-manifest.js";
 import {prepareServiceUpgrade} from "./service-upgrade.js";
 import {switchServiceUpgrade,rollbackServiceUpgrade,reconcileServiceUpgrade} from "./service-switch.js";
@@ -214,11 +215,17 @@ async function main(): Promise<void> {
     const credentialRef = flag(args, "--credential-ref");
     const resolveSecret = (reference: string) => createDefaultSecretStore({ dataDirectory: dataDirectory(args) })
       .resolve(reference, { principal: "controller", purpose: "integration" });
-    const githubReview = args.includes("--github-run"), linearReview = args.includes("--linear-outbox");
+    const selectors = ["--github-run", "--linear-outbox", "--slack-post"].filter(option => args.includes(option));
+    const selector = selectors[0], slackMessage = flag(args, "--slack-message");
+    const id = selector ? flag(args, selector) : undefined;
+    const remote = selectors.length > 0 || args.includes("--credential-ref") || args.includes("--slack-message");
+    const validLookup = selectors.length === 1 && id && !id.startsWith("--") && credentialRef && !credentialRef.startsWith("--") &&
+      (selector === "--slack-post" ? slackMessage && !slackMessage.startsWith("--") : !args.includes("--slack-message"));
+    const lookupHelp = "one of --github-run <run-id>, --linear-outbox <outbox-id> or --slack-post <post-id> --slack-message <message-id>, and --credential-ref <secret-reference>";
     if (args.includes("--activate")) {
       const source = flag(args, "--source-data-dir");
       const bundle = flag(args, "--bundle");
-      if (!source || source.startsWith("--") || !target || target.startsWith("--") || githubReview || linearReview ||
+      if (!source || source.startsWith("--") || !target || target.startsWith("--") || remote ||
           (args.includes("--bundle") && (!bundle || bundle.startsWith("--"))) ||
           ["--review", "--reconcile", "--execute", "--credential-ref"].some(value => args.includes(value))) {
         throw Error("Use restore --activate --source-data-dir <stopped-source> --target-data-dir <prepared-directory> [--bundle <sealed-bundle>] [--confirm]");
@@ -230,34 +237,32 @@ async function main(): Promise<void> {
       return;
     }
     if (args.includes("--reconcile")) {
-      const id = flag(args, githubReview ? "--github-run" : "--linear-outbox");
-      if (!target || target.startsWith("--") || githubReview === linearReview || !id || id.startsWith("--") ||
-          !credentialRef || credentialRef.startsWith("--") ||
+      if (!target || target.startsWith("--") || !validLookup || !credentialRef || !id ||
           ["--review", "--bundle", "--execute"].some(incompatible => args.includes(incompatible))) {
-        throw Error("Use restore --reconcile --target-data-dir <prepared-directory> with one of --github-run <run-id> or --linear-outbox <outbox-id>, --credential-ref <secret-reference>, and --confirm");
+        throw Error(`Use restore --reconcile --target-data-dir <prepared-directory> with ${lookupHelp} and --confirm`);
       }
       const options = { targetDirectory: target, credentialRef, resolveSecret, confirmed: args.includes("--confirm") };
-      const result = githubReview
-        ? await reconcileRestoredGitHubPullRequest({ ...options, runId: id })
-        : await reconcileRestoredLinearComment({ ...options, outboxId: id });
+      let result;
+      if (selector === "--github-run") result = await reconcileRestoredGitHubPullRequest({ ...options, runId: id });
+      else if (selector === "--linear-outbox") result = await reconcileRestoredLinearComment({ ...options, outboxId: id });
+      else result = await reconcileRestoredSlackPost({ ...options, postId: id, messageId: slackMessage! });
       console.log(JSON.stringify(result, null, 2));
       return;
     }
-    const remote = githubReview || linearReview || args.includes("--credential-ref");
     if (remote && !args.includes("--review")) throw Error("External lookup requires restore --review");
     if (args.includes("--review")) {
       if (!target || target.startsWith("--") || ["--bundle", "--execute", "--confirm"].some(flag => args.includes(flag))) {
         throw Error("Use restore --review --target-data-dir <prepared-directory>");
       }
       if (remote) {
-        const id = flag(args, githubReview ? "--github-run" : "--linear-outbox");
-        if (githubReview === linearReview || !id || id.startsWith("--") || !credentialRef || credentialRef.startsWith("--")) {
-          throw Error("Use restore --review --target-data-dir <directory> with one of --github-run <run-id> or --linear-outbox <outbox-id>, and --credential-ref <secret-reference>");
+        if (!validLookup || !credentialRef || !id) {
+          throw Error(`Use restore --review --target-data-dir <prepared-directory> with ${lookupHelp}`);
         }
         const options = { targetDirectory: target, credentialRef, resolveSecret };
-        const result = githubReview
-          ? await observeRestoredGitHubPullRequest({ ...options, runId: id })
-          : await observeRestoredLinearComment({ ...options, outboxId: id });
+        let result;
+        if (selector === "--github-run") result = await observeRestoredGitHubPullRequest({ ...options, runId: id });
+        else if (selector === "--linear-outbox") result = await observeRestoredLinearComment({ ...options, outboxId: id });
+        else result = await observeRestoredSlackPost({ ...options, postId: id, messageId: slackMessage! });
         console.log(JSON.stringify(result, null, 2));
       } else {
         console.log(JSON.stringify(reviewLocalRestore(target), null, 2));
