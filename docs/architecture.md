@@ -190,6 +190,9 @@ For a saved GitHub.com push, restore review can check the original repository,
 branches, commit, and Dispatcher marker through the SCM connector. It resolves
 the operator-selected credential only after the saved identity is established
 and issues a read request. Absent or ambiguous evidence leaves delivery unresolved.
+For Linear comment notifications, restore review binds an Outbox row to its
+saved issue and scans for the original content and Dispatcher marker. The
+query records evidence only and does not change the Outbox or authorize replay.
 Offline service-upgrade preparation requires unloaded supervision, exclusive data
 ownership, normalized pinned definitions, equal schema/writer contracts and no
 active/uncertain work or native bindings. Its reviewed plan binds definition,

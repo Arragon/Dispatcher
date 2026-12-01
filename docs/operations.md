@@ -317,6 +317,18 @@ returns one pull request with the same identity and Dispatcher marker.
 An unconfirmed result leaves the operation unresolved. Startup remains
 blocked while the other external effects are reconciled.
 
+For a saved Linear comment notification, use
+`restore --review --target-data-dir <prepared-directory> --linear-outbox <outbox-id> --credential-ref secret://linear/recovery`.
+Use a configured Linear credential with read access to the original issue.
+This lookup supports the standard Linear endpoint. The command checks the
+saved connector address and task binding, then looks for a unique comment
+with the original content and Dispatcher marker. A changed, missing, or
+duplicated comment stays unresolved. Ordinary issue updates have no comment
+marker and require separate reconciliation. The report leaves the queue and
+both startup protections in place. If the saved configuration was updated
+at or after the notification was queued, the endpoint used for the original
+attempt cannot be established from the backup and the command stops.
+
 ## Inspect orphan workspaces and processes
 
 Run the read-only report against an existing data directory:

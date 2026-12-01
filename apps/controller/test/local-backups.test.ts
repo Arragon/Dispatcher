@@ -9,6 +9,7 @@ import {afterEach,describe,expect,it} from "vitest";
 import {DispatcherDatabase,migrations,inspectDispatcherDatabase,acquireInstanceLock} from "@dispatcher/persistence";
 import {createLocalDatabaseBackup,restoreLocalDatabase} from "../src/local-backups.js";
 import {observeRestoredGitHubPullRequest} from "../src/restore-github.js";
+import {observeRestoredLinearComment} from "../src/restore-linear.js";
 
 const roots:string[]=[];function root(){const value=mkdtempSync(join(tmpdir(),"dispatcher-local-backup-"));roots.push(value);return value;}
 afterEach(()=>{for(const path of roots.splice(0))rmSync(path,{recursive:true,force:true});});
@@ -48,6 +49,97 @@ describe("offline database backup and restore preparation",()=>{
 });
 
 describe("restore review", () => {
+  it("observes a unique intact Linear comment across pages and holds ambiguous notifications", async () => {
+    const directory = root(), bundle = join(root(), "bundle"), restored = join(root(), "restored");
+    const db = new DispatcherDatabase(join(directory, "dispatcher.sqlite"));
+    const issueId = "bd97583e-3aab-4ce5-8591-cd6c9b1763ca";
+    const text = "private restore fixture comment", now = new Date().toISOString();
+    try {
+      db.writeCanonicalTask("task-1", 0, { id: "task-1", revision: 1 }, now);
+      const configAt = new Date(Date.parse(now) - 1000).toISOString();
+      db.writeConfigState(0, { schemaVersion: 1, updatedAt: configAt, document: { connectors: [
+        { id: "linear-a", definitionId: "task.linear", kind: "task" },
+        { id: "linear-custom", definitionId: "task.linear", kind: "task",
+          settings: { endpoint: "https://custom.example/graphql" } },
+      ] } });
+      for (const [id, connectorId] of [["comment1", "linear-a"], ["custom-comment", "linear-custom"]] as const) {
+        db.saveConnectorInstance({ id: connectorId, definitionId: "task.linear", kind: "task",
+          document: {}, revision: 1, updatedAt: now });
+        db.saveExternalBinding({ id: `binding:${id}`, canonicalEntityId: "task-1",
+          connectorInstanceId: connectorId, entityType: "task", externalId: issueId,
+          projectionState: "PENDING", document: {}, updatedAt: now });
+        db.enqueueOutboxEvent({
+          id, connectorInstanceId: connectorId, idempotencyKey: `command1:${connectorId}`,
+          eventType: "task.comment", status: "PENDING", attempt: 1, availableAt: now, createdAt: now,
+          payload: { operation: "comment", externalId: issueId, body: text, canonicalTaskId: "task-1", canonicalRevision: 1 },
+        });
+      }
+      db.handle.prepare(`
+        INSERT INTO outbox_events(id, connector_instance_id, idempotency_key, event_type, payload_json, status, attempt, available_at, created_at)
+        SELECT 'malformed', connector_instance_id, 'malformed:linear-a', event_type, ?, status, attempt, available_at, created_at
+        FROM outbox_events WHERE id='comment1'
+      `).run("private malformed snapshot comment");
+      db.handle.prepare(`
+        INSERT INTO outbox_events(id, connector_instance_id, idempotency_key, event_type, payload_json, status, attempt, available_at, created_at)
+        SELECT 'older-comment', connector_instance_id, 'older:linear-a', event_type, payload_json, status, attempt, available_at, ?
+        FROM outbox_events WHERE id='comment1'
+      `).run(new Date(Date.parse(now) - 2000).toISOString());
+    } finally {
+      db.close();
+    }
+    await createLocalDatabaseBackup(directory, bundle);
+    restoreLocalDatabase(bundle, restored, { execute: true, confirmed: true });
+    const database = join(restored, "dispatcher.sqlite"), before = hash(database);
+    const marker = "<!-- dispatcher:command1:linear-a -->";
+    const matching = { id: "comment-external-1", body: text + "\n\n" + marker };
+    let ambiguous = false;
+    const calls: Array<string | null> = [];
+    const input = {
+      targetDirectory: restored, outboxId: "comment1", credentialRef: "secret://linear/recovery",
+      resolveSecret: async () => "fixture-token",
+      fetch: async (url: unknown, request?: RequestInit) => {
+        expect(String(url)).toBe("https://api.linear.app/graphql");
+        const data = JSON.parse(String(request?.body));
+        expect(data.query).toMatch(/^query RestoreComment/);
+        expect(data.query).not.toContain("mutation");
+        expect(data.variables.id).toBe(issueId);
+        expect(request?.redirect).toBe("error");
+        expect(String(request?.body)).not.toContain(text);
+        calls.push(data.variables.after);
+        const contents = data.variables.after ? [matching] :
+          ambiguous ? [{ id: "comment-edited", body: "edited\n\n" + marker }] : [];
+        return new Response(JSON.stringify({ data: { issue: { id: issueId, comments: {
+          nodes: contents, pageInfo: { hasNextPage: !data.variables.after, endCursor: "second-page" },
+        } } } }));
+      },
+    };
+    const result = await observeRestoredLinearComment(input);
+    expect(result).toMatchObject({
+      outboxId: "comment1", activation: "blocked", observation: { state: "matched", commentId: matching.id },
+    });
+    expect(JSON.stringify(result)).not.toContain(text);
+    ambiguous = true;
+    expect((await observeRestoredLinearComment(input)).observation).toEqual({ state: "unconfirmed" });
+    expect(calls).toEqual([null, "second-page", null, "second-page"]);
+    await expect(observeRestoredLinearComment({
+      ...input, outboxId: "missing", resolveSecret: async () => { throw Error("unexpected credential access"); },
+    })).rejects.toThrow("RESTORE_LINEAR_IDENTITY_UNCONFIRMED");
+    await expect(observeRestoredLinearComment({
+      ...input, outboxId: "custom-comment", resolveSecret: async () => { throw Error("unexpected credential access"); },
+    })).rejects.toThrow("RESTORE_LINEAR_ENDPOINT_UNCONFIRMED");
+    await expect(observeRestoredLinearComment({
+      ...input, outboxId: "older-comment", resolveSecret: async () => { throw Error("unexpected credential access"); },
+    })).rejects.toThrow("RESTORE_LINEAR_ENDPOINT_UNCONFIRMED");
+    await expect(observeRestoredLinearComment({
+      ...input, outboxId: "malformed", resolveSecret: async () => { throw Error("unexpected credential access"); },
+    })).rejects.toThrow(/^RESTORE_LINEAR_IDENTITY_UNCONFIRMED$/);
+    await expect(observeRestoredLinearComment({
+      ...input, fetch: async () => new Response("private malformed provider comment"),
+    })).rejects.toThrow(/^Linear recovery returned invalid JSON$/);
+    expect(hash(database)).toBe(before);
+    expect(existsSync(database + ".restore-pending")).toBe(true);
+  });
+
   it("checks the frozen pushed identity on GitHub without starting a restored Controller", async () => {
     const directory = root(), bundle = join(root(), "bundle"), restored = join(root(), "restored");
     const db = new DispatcherDatabase(join(directory, "dispatcher.sqlite"));

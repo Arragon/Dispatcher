@@ -164,6 +164,65 @@ export function readRestoreGitHubIdentity(path: string, runId: string) {
     };
   });
 }
+export function readRestoreLinearComment(path: string, outboxId: string) {
+  return withPreparedRestore(path, (db, _schemaVersion, snapshotSha256) => {
+    const object = (value: unknown): Record<string, unknown> =>
+      value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+    const parse = (raw: string, code: string): Record<string, unknown> => {
+      try { return object(JSON.parse(raw)); }
+      catch (error) { throw Error(code, { cause: error }); }
+    };
+    const row = db.prepare(`
+      SELECT o.connector_instance_id AS connectorId, o.idempotency_key AS key, o.created_at AS createdAt,
+        CASE WHEN length(CAST(o.payload_json AS BLOB))<=1048576 THEN o.payload_json END AS payload
+      FROM outbox_events o JOIN connector_instances c ON c.id=o.connector_instance_id
+      WHERE o.id=? AND o.event_type='task.comment' AND o.status IN ('PENDING','DEAD')
+        AND c.definition_id='task.linear' AND c.kind='task'
+    `).get(outboxId);
+    if (!row || typeof row.connectorId !== "string" || typeof row.key !== "string" ||
+        !row.key.endsWith(":" + row.connectorId) || typeof row.payload !== "string") {
+      fail("RESTORE_LINEAR_IDENTITY_UNCONFIRMED");
+    }
+    const { operation, canonicalTaskId, canonicalRevision, externalId, body } =
+      parse(row.payload, "RESTORE_LINEAR_IDENTITY_UNCONFIRMED");
+    if (operation !== "comment" || typeof canonicalTaskId !== "string" || typeof externalId !== "string" ||
+        typeof body !== "string" || typeof canonicalRevision !== "number" ||
+        !Number.isSafeInteger(canonicalRevision) || canonicalRevision < 1 ||
+        !db.prepare(`
+          SELECT 1 FROM external_bindings b JOIN canonical_tasks t ON t.id=b.canonical_entity_id
+          WHERE b.connector_instance_id=? AND b.entity_type='task' AND b.external_id=?
+            AND b.canonical_entity_id=? AND t.revision>=?
+        `).get(row.connectorId, externalId, canonicalTaskId, canonicalRevision)) {
+      fail("RESTORE_LINEAR_IDENTITY_UNCONFIRMED");
+    }
+    const configRow = db.prepare(`
+      SELECT updated_at AS updatedAt,
+        CASE WHEN length(CAST(document_json AS BLOB))<=1048576 THEN document_json END AS document
+      FROM config_state WHERE singleton=1
+    `).get();
+    const endpointError = "RESTORE_LINEAR_ENDPOINT_UNCONFIRMED";
+    // Without a per-attempt endpoint receipt, a later config can describe a
+    // different destination from the one that accepted the original request.
+    if (typeof configRow?.document !== "string" || typeof configRow.updatedAt !== "string" ||
+        typeof row.createdAt !== "string" || !(Date.parse(configRow.updatedAt) < Date.parse(row.createdAt))) {
+      fail(endpointError);
+    }
+    const { connectors } = parse(configRow.document, endpointError);
+    if (!Array.isArray(connectors)) fail(endpointError);
+    const matches = connectors.map(object).filter(connector => connector.id === row.connectorId);
+    const connector = matches[0];
+    if (matches.length !== 1 || connector?.definitionId !== "task.linear" || connector.kind !== "task" ||
+        (connector.settings !== undefined && connector.settings !== object(connector.settings))) {
+      fail(endpointError);
+    }
+    const endpoint = object(connector.settings).endpoint;
+    if (endpoint !== undefined && endpoint !== "https://api.linear.app/graphql") fail(endpointError);
+    return {
+      snapshotSha256, outboxId, connectorId: row.connectorId, canonicalTaskId, canonicalRevision,
+      identity: { issueId: externalId, body, idempotencyKey: row.key },
+    };
+  });
+}
 export interface RecoveryInventory {
  version:1;schemaVersion:number;reconciliationRequired:boolean;unresolvedWorkspaceReferences:number;runIds:string[];
  references:Array<{kind:"run"|"session"|"adapter-session";id:string;path:string}>;
