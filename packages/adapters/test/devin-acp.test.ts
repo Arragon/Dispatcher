@@ -316,9 +316,38 @@ it("separates guarded cancellation submission from the original prompt terminal"
   expect(await pending).toMatchObject({ stopReason: "cancelled" }); expect(f.calls().filter(m => m.method === "session/cancel")).toEqual([expect.objectContaining({ params: { sessionId: "native-exact" } })]);
 });
 it("does not fabricate cancellation when the original native terminal is lost", async () => {
-  const f = fixture("prompt-lost-cancel"), { client, binding } = await ready(f), pending = client.prompt({ binding, message: "inspect" }, { beforeSend: () => {}, timeoutMs: 150 }); void pending.catch(() => {});
-  await vi.waitFor(() => expect(f.calls().some(m => m.method === "session/prompt")).toBe(true));
-  expect(await client.cancelPrompt({ binding }, { beforeSend: () => {} })).toMatchObject({ disposition: "submitted" }); await expect(pending).rejects.toMatchObject({ code: "DEVIN_ACP_TIMEOUT" });
+  const f = fixture("prompt-lost-cancel"), { client, binding } = await ready(f);
+  const realSetTimeout = setTimeout;
+  const waitForNativeCalls = async (method: string) => {
+    const deadline = Date.now() + 1_000;
+    while (true) {
+      try {
+        const calls = f.calls().filter(call => call.method === method);
+        if (calls.length || Date.now() >= deadline) return calls;
+      } catch (error) {
+        // The child may still be writing the fixture's JSON log.
+        if (!(error instanceof SyntaxError) || Date.now() >= deadline) throw error;
+      }
+      await new Promise<void>(resolve => realSetTimeout(resolve, 20));
+    }
+  };
+  vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+  const pending = client.prompt({ binding, message: "inspect" }, { beforeSend: () => {}, timeoutMs: 150 });
+  void pending.catch(() => {});
+  try {
+    // The fixture uses real IPC. Advance the client clock after both messages arrive.
+    expect(await waitForNativeCalls("session/prompt")).toHaveLength(1);
+    expect(await client.cancelPrompt({ binding }, { beforeSend: () => {} })).toMatchObject({ disposition: "submitted" });
+    expect(await waitForNativeCalls("session/cancel")).toEqual([
+      expect.objectContaining({ params: { sessionId: "native-exact" } }),
+    ]);
+    vi.advanceTimersByTime(149);
+    expect(client.disconnectSignal.aborted).toBe(false);
+    vi.advanceTimersByTime(1);
+  } finally {
+    vi.useRealTimers();
+  }
+  await expect(pending).rejects.toMatchObject({ code: "DEVIN_ACP_TIMEOUT" });
 });
 it("rejects a failing synchronous update consumer without forwarding its error", async () => {
   const f = fixture(), { client, binding } = await ready(f);
