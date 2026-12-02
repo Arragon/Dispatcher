@@ -595,9 +595,16 @@ local task at the start and every 30 minutes. It also holds an authenticated SSE
 stream and paginates synthetic history every five minutes. A short run can use
 `--duration 120`. Set `--codex-home`, `--codex-model` or `--mixed-task-interval`
 to select an account directory, model or task cadence. The report records the
-measured interval, completed tasks, native model invocations, history reads,
-SSE bytes and Controller resources. Full soak acceptance still requires the
-remaining process and I/O measurements listed in the plan.
+measured interval, completed tasks, native model invocations, history reads
+and SSE bytes during the window. A benchmark-only preload records the
+Controller's event-loop delay at 20 ms resolution, SQLite row changes and HTTP
+request starts.
+The descriptor series samples the Controller PID through the operating
+system. Use `--runtime-telemetry` to collect the same metrics in an idle run.
+The SQLite counter includes changes later rolled back on the primary
+connection. The native invocation ledger counts real Codex calls. The
+HTTP counters cover Controller traffic, while the Codex subprocess has its
+own provider connections. A short mixed run remains a preflight for P7.
 
 The metering harness seeds 1k active and 10k historical synthetic Runs, then
 collects all 11k through the Controller's guarded usage reader. Fleet must respond
