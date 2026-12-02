@@ -27,3 +27,45 @@ it.each(["ready","replay","live"] as const)("disconnects an owned SSE stream whe
     expect(writes).toBe(stoppedWrites);
   }finally{spy.mockRestore();response?.destroy();request?.destroy();await service.stop();rmSync(root,{recursive:true,force:true});}
 });
+
+it("advances the cursor with an expired-history reset and keeps the live stream connected", async () => {
+  const root = mkdtempSync(join(tmpdir(), "dashboard-expired-cursor-"));
+  const service = new ControllerService({ dataDirectory: root, port: 0, ownerToken: "stream-owner", withRunner: true, backgroundWorker: { enabled: false } });
+  const headers = { authorization: "Bearer stream-owner" };
+  let request: ReturnType<typeof get> | undefined;
+  let response: IncomingMessage | undefined;
+  try {
+    await service.start();
+    const stream = service["fleetEvents"];
+    const expired = stream.publish("runner.changed", "expired", { key: "expired" }).cursor;
+    const padding = "Ordinary text in a dashboard event. ".repeat(120);
+    for (let index = 0; index <= stream.capacity; index++) {
+      stream.publish("runner.changed", `queued-${index}`, { key: "pre-reset", padding });
+    }
+    const boundary = stream.since(expired).cursor;
+    const frames: string[] = [];
+    request = get(`${service.app.listeningOrigin}/api/events`, { headers: { ...headers, "last-event-id": String(expired) } }, received => {
+      response = received;
+      received.on("error", () => undefined);
+      received.setEncoding("utf8");
+      let remainder = "";
+      received.on("data", chunk => {
+        const complete = (remainder + chunk).split("\n\n");
+        remainder = complete.pop()!;
+        frames.push(...complete);
+      });
+    });
+    request.on("error", () => undefined);
+    await vi.waitFor(() => expect(frames.some(frame => frame.includes("event: fleet.reset"))).toBe(true));
+    expect(frames.find(frame => frame.includes("event: fleet.reset"))).toContain(`id: ${boundary}\n`);
+    const live = stream.publish("runner.changed", "fresh", { key: "live-after-reset" });
+    await vi.waitFor(() => expect(frames.some(frame => frame.startsWith(`id: ${live.cursor}\n`) && frame.includes("live-after-reset"))).toBe(true));
+    expect(frames.some(frame => frame.includes("pre-reset"))).toBe(false);
+    expect((await service.app.inject({ url: "/api/system-impact", headers })).json().dashboardClients).toBe(1);
+  } finally {
+    response?.destroy();
+    request?.destroy();
+    await service.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

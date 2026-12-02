@@ -1029,6 +1029,8 @@ records. Meaningful activity discards explicit noise and coalesces identical
 signals. Stall detection keeps `WAITING_USER`, `WAITING_RESOURCE` and terminal
 runs out of the stalled bucket. Dashboard events use a bounded coalescing
 buffer, monotonic cursors and reset snapshots when a reconnect cursor expires.
+The reset snapshot advances the stream cursor to the snapshot boundary, so
+subsequent events can continue from that point.
 Task and run tables page on the server; closing the dashboard closes EventSource
 and leaves no polling loop.
 

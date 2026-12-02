@@ -5895,8 +5895,12 @@ export class ControllerService {
         close(); return false;
       };
       if (!send(`event: ready\ndata: ${JSON.stringify({ connected: true, cursor: replay.cursor, reset: replay.reset })}\n\n`)) return;
-      if (replay.reset && !send(`event: fleet.reset\ndata: ${JSON.stringify({ snapshot: this.fleetSnapshot() })}\n\n`)) return;
-      for (const event of replay.events) if (!send(`id: ${event.cursor}\nevent: ${event.type}\ndata: ${JSON.stringify(redactValue(event.payload))}\n\n`)) return;
+      if (replay.reset) {
+        // The rebuilt snapshot covers all earlier events. Resume from its stream boundary.
+        if (!send(`id: ${replay.cursor}\nevent: fleet.reset\ndata: ${JSON.stringify({ snapshot: this.fleetSnapshot() })}\n\n`)) return;
+      } else {
+        for (const event of replay.events) if (!send(`id: ${event.cursor}\nevent: ${event.type}\ndata: ${JSON.stringify(redactValue(event.payload))}\n\n`)) return;
+      }
       unsubscribe = this.fleetEvents.subscribe((event) => { send(`id: ${event.cursor}\nevent: ${event.type}\ndata: ${JSON.stringify(redactValue(event.payload))}\n\n`); });
       keepAlive = setInterval(() => { send(": keep-alive\n\n"); }, 30_000); keepAlive.unref();
     });
