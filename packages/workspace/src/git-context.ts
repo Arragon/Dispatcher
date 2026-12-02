@@ -16,14 +16,24 @@ export function sameGitWorktreeContext(expected:GitWorktreeContext,actual:GitWor
 }
 /** The callback removes exactly one terminal LF. Every entered query settles. */
 export async function readGitWorktreeContext(_cwd:string,query:(args:string[])=>Promise<string>):Promise<GitWorktreeContext>{
- const queries=[["--show-toplevel"],["--absolute-git-dir"],["--git-common-dir"],["--git-path","objects"]].map(args=>["rev-parse","--path-format=absolute",...args]);queries.push(["rev-parse","--git-path","index"]);
- const results=await Promise.allSettled(queries.map(args=>Promise.resolve().then(()=>query(args))));
- // Callback exceptions belong to their owner, including authority/storage errors.
- const values=results.map(result=>{if(result.status==="rejected")throw result.reason;return result.value;});
+ const directoryOptions=[["--show-toplevel"],["--absolute-git-dir"],["--git-common-dir"],["--git-path","objects"]];
+ const readAll=async(commands:string[][])=>{
+  const results=await Promise.allSettled(commands.map(args=>Promise.resolve().then(()=>query(args))));
+  // Callback exceptions belong to their owner, including authority/storage errors.
+  return results.map(result=>{if(result.status==="rejected")throw result.reason;return result.value;});
+ };
+ const [directories,index]=await readAll([
+  ["rev-parse","--path-format=absolute",...directoryOptions.flat()],
+  ["rev-parse","--git-path","index"],
+ ]);
+ // Git emits raw, newline-delimited paths. Read them separately when a path itself contains LF.
+ const lines=directories!.split("\n");
+ const values=lines.length===directoryOptions.length ? lines :
+  await readAll(directoryOptions.map(args=>["rev-parse","--path-format=absolute",...args]));
  try{
   const identity=async(reported:string):Promise<GitDirectoryIdentity>=>{if(!isAbsolute(reported)||reported.includes("\0"))throw new GitContextError();const physical=await realpath(reported),info=await lstat(physical);if(!info.isDirectory()||!Number.isSafeInteger(info.dev)||info.dev<0||!Number.isSafeInteger(info.ino)||info.ino<0)throw new GitContextError();return {path:physical,device:info.dev,inode:info.ino};};
-  const worktree=await identity(values[0]!),gitDirectory=await identity(values[1]!),commonDirectory=await identity(values[2]!),objectsDirectory=await identity(values[3]!),index=values[4]!;
-  if(!isAbsolute(index)||index.includes("\0"))throw new GitContextError();
+  const worktree=await identity(values[0]!),gitDirectory=await identity(values[1]!),commonDirectory=await identity(values[2]!),objectsDirectory=await identity(values[3]!);
+  if(!index||!isAbsolute(index)||index.includes("\0"))throw new GitContextError();
   // Git's absolute path-format resolves final symlinks; canonicalize only the parent.
   const indexPath=join(await realpath(dirname(index)),basename(index)),info=await lstat(indexPath).catch(error=>{if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error;return undefined;});
   if(info&&!info.isFile())throw new GitContextError();return {worktree,gitDirectory,commonDirectory,objectsDirectory,indexPath};
