@@ -2,7 +2,7 @@ import type {NativeModelInvocation} from "@dispatcher/domain";
 import {AdapterContractError,type AdapterSession} from "./contracts.js";
 import type {SessionStore} from "./generic.js";
 
-/** Synchronous effect-admission paths only; async acquiring returns are not proof. Never retain prompt, argv or credentials. */
+/** Record an owned submission or validated backend receipt. Keep prompt, argv and credentials out of the ledger. */
 export function recordModelInvocation(store:SessionStore,session:AdapterSession,kind:NativeModelInvocation["kind"],model:NativeModelInvocation["model"]):void {
   if(!session.turnId||!session.profileId)throw new AdapterContractError("MODEL_INVOCATION_UNKNOWN","Invocation identity is missing");
   const record:NativeModelInvocation={version:1,id:session.turnId,sessionId:session.id,runId:session.runId,profileId:session.profileId,backendId:session.backendId,kind,invokedAt:new Date().toISOString(),model:structuredClone(model),

@@ -110,6 +110,7 @@ export interface CodexStartInput {
   executionRef?:ExecutionContextRef;
   executionSelection?:ExecutionSelection;
   beforePrompt?:()=>void;
+  onPromptAccepted?:(receipt:{nativeSessionId:string;nativeTurnId:string;model:string;reasoningEffort?:string})=>void;
   onBinding?:(binding:NativeBinding)=>Promise<void>;
   onNativeEvent?:(fact:NativeTurnFact)=>void|Promise<void>;
 }
@@ -373,7 +374,15 @@ export class CodexAdapter implements AgentAdapter {
       ...(typeof session.executionSelection?.nativeParameters.reasoningEffort==="string" ? {reasoningEffort:session.executionSelection.nativeParameters.reasoningEffort}:{}),
       prompt: request.prompt ?? "Inspect the task context and report readiness.",
       ...(model?{model}:{}),
-      ...(nativeOptions&&observer?{...nativeOptions,onNativeEvent:observer,executionRef:session.executionRef!,executionSelection:selection!,commandId:this.require(session.id).nativeInvocationId!}:{}),
+      ...(nativeOptions&&observer?{...nativeOptions,onNativeEvent:observer,executionRef:session.executionRef!,executionSelection:selection!,commandId:this.require(session.id).nativeInvocationId!,
+        onPromptAccepted:receipt=>{
+          nativeOptions.beforeObserve();
+          const current=this.require(session.id);
+          if(current.providerSessionId!==receipt.nativeSessionId||current.turnId!==session.turnId||!receipt.nativeTurnId||current.modelInvocationId!==undefined)throw new AdapterContractError("MODEL_INVOCATION_UNKNOWN","Native prompt receipt does not own this invocation");
+          recordModelInvocation(this.store,current,"start",{id:receipt.model,options:receipt.reasoningEffort?{reasoningEffort:receipt.reasoningEffort}:{}});
+          this.store.save(current);
+        },
+      }:{}),
       ...(this.backend instanceof CodexCliBackend ? { beforePrompt: () => { this.assertCliAdmission(); assertAdapterWriteAdmission(request.beforeSend); } } : {}),
     };
     let turn:CodexTurn;

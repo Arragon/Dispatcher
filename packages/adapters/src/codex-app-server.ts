@@ -211,7 +211,7 @@ class AppServerTurn implements CodexTurn {
   snapshot():Pick<CodexTurnResult,"events"|"providerSessionId"> {return {events:structuredClone(this.received),...(this.threadId?{providerSessionId:this.threadId}:{})};}
   events():NormalizedCodexEvent[]{return structuredClone(this.received);}
   recordFact(fact:NativeTurnFact):Promise<void>{return this.observe(fact);}
-  detachCallbacks():void {delete this.input.onNativeEvent;delete this.input.onBinding;delete this.input.beforePrompt;}
+  detachCallbacks():void {delete this.input.onNativeEvent;delete this.input.onBinding;delete this.input.beforePrompt;delete this.input.onPromptAccepted;}
   async cancel():Promise<void>{if(this.completed)return;await this.ready();if(this.completed)return;await this.interrupt();}
   record(event:NormalizedCodexEvent):void {this.received.push(event);if(this.received.length>256)this.received.shift();}
   finish(state:CodexTurnResult["state"],summary:string):void {
@@ -396,6 +396,12 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
       const accepted=object(object(await this.request("turn/start",{threadId:turn.threadId,input:[{type:"text",text:input.prompt}],model:policy.model,...(policy.reasoningEffort?{effort:policy.reasoningEffort}:{}),cwd:this.workspace,approvalPolicy:policy.approvalPolicy,approvalsReviewer:"user",sandboxPolicy:policy.sandbox},undefined,()=>{admit();this.binding(binding);})).turn);
       if(!validText(accepted.id)||!["inProgress","completed","failed","interrupted"].includes(String(accepted.status)))throw new AdapterContractError("CODEX_PROTOCOL_INVALID","Native turn receipt is malformed");
       if(turn.turnId&&turn.turnId!==accepted.id)throw new AdapterContractError("CODEX_TURN_IDENTITY_CHANGED","Native turn receipt differs from the observed turn");turn.turnId=accepted.id;
+      const onPromptAccepted=input.onPromptAccepted;
+      if(onPromptAccepted)await this.persistMetadata(()=>{
+        if(this.disconnected)throw new AdapterContractError("CODEX_NATIVE_RECONCILIATION_REQUIRED","Native prompt acknowledgement lost its owning connection");
+        this.binding(binding);
+        assertAdapterWriteAdmission(()=>onPromptAccepted({nativeSessionId:binding.nativeSessionId,nativeTurnId:String(accepted.id),model:policy.model,...(policy.reasoningEffort?{reasoningEffort:policy.reasoningEffort}:{})}));
+      });
       if(this.closedTurns.has(hash([turn.threadId,turn.turnId])))turn.stopping=true;
       turn.admitting=false;
       for(const event of turn.buffered)this.applyNotification(turn,event.method,event.params);turn.buffered.length=0;

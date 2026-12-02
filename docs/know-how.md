@@ -1117,6 +1117,9 @@
   native-start journal id. Derive the owning Run from the managed workspace and
   compare its reserved Adapter session, immutable selection/reference and lease;
   never use that invocation id to find or manufacture another Run.
+- The Codex App Server model ledger records the submitted model and effort
+  after the owning backend validates its exact turn/start receipt. Host
+  acquisition and thread binding alone do not establish a model invocation.
 - Codex App Server thread.sessionId is the shared session-tree root, while id is
   the individual thread; validate both for the root-only backend before saving a
   binding or reading history. cliVersion is creation metadata, so upgrading the

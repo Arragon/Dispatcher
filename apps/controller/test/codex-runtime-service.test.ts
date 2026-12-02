@@ -455,13 +455,15 @@ it.each((["initialize","binding"] as const).flatMap(phase=>(["grant","lease","li
   f.service.database.handle.prepare("UPDATE entities SET document_json=json_set(document_json,'$.jobId','foreign') WHERE kind='task-rhiza-binding' AND id=?").run(run.taskId);
  }
  else if(drift==="runtime")f.service["codexRuntimes"].delete("p");else registry(f.service).set("p",{} as AgentAdapter);
- try{held.resolve();await f.service["rhizaJobs"].drain();expect(f.ports[0]!.calls).not.toContain("turn/start");expect(f.service.database.getEntity("rhiza-job",accepted.receipt.jobId)).toMatchObject({dispatch:{state:"unknown"}});expect(f.service.database.listEntities("model-invocation")).toEqual([]);}
+ try{held.resolve();await f.service["rhizaJobs"].drain();expect(f.ports[0]!.calls).not.toContain("turn/start");expect(f.service.database.getEntity("rhiza-job",accepted.receipt.jobId)).toMatchObject({dispatch:{state:"unknown"}});expect(f.service.database.handle.prepare("SELECT COUNT(*) AS n FROM native_model_invocations").get()?.n).toBe(0);}
  finally{held.resolve();f.service["codexRuntimes"].set("p",runtime);registry(f.service).set("p",adapter);}
 });
-it("retains the async Codex invocation and binding without fabricating legacy model or owned-turn proof",async()=>{
+it("records the model once after the native Codex prompt receipt without fabricating owned-turn proof",async()=>{
  const f=await fixture(),accepted=await admitNative(f);await f.service["rhizaJobs"].drain();const run=f.service.database.listEntities("run")[0] as unknown as Run;
  expect(f.service.database.getEntity("rhiza-job",accepted.receipt.jobId)).toMatchObject({dispatch:{state:"observed",runId:run.id}});
  const adapterSession=f.service.database.getEntity("adapter-session",run.sessionId) as {nativeInvocationId:string;nativeBinding:unknown;modelInvocationId?:string};
- expect(adapterSession.nativeInvocationId).toBeTruthy();expect(adapterSession.nativeBinding).toEqual(new InteractionStore(f.service.database).binding(run.sessionId));expect(adapterSession.modelInvocationId).toBeUndefined();
- expect(f.service.database.handle.prepare("SELECT COUNT(*) AS n FROM native_model_invocations").get()?.n).toBe(0);expect(f.service.database.handle.prepare("SELECT COUNT(*) AS n FROM native_turn_completions").get()?.n).toBe(0);
+ expect(adapterSession.nativeInvocationId).toBeTruthy();expect(adapterSession.nativeBinding).toEqual(new InteractionStore(f.service.database).binding(run.sessionId));
+ const records=f.service.database.handle.prepare("SELECT record_json FROM native_model_invocations WHERE run_id=?").all(run.id).map(row=>JSON.parse(String(row.record_json)));
+ expect(records).toEqual([expect.objectContaining({id:adapterSession.modelInvocationId,runId:run.id,sessionId:run.sessionId,backendId:"codex-app-server",kind:"start",model:expect.objectContaining({id:run.executionSelection?.requestedModel})})]);
+ expect(f.service.database.handle.prepare("SELECT COUNT(*) AS n FROM native_turn_completions").get()?.n).toBe(0);
 });
