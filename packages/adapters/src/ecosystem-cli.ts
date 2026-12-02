@@ -27,7 +27,7 @@ import {
   type AgentAdapter,
 } from "./contracts.js";
 import { MemorySessionStore, startSessionId, type SessionStore } from "./generic.js";
-import {isExecutionContextRef,validateExecutionBinding,type AccountModelCatalog,type ExecutionContextRef,type ExecutionSelection,type NativeBinding,type NativeTurnFact} from "@dispatcher/domain";
+import {isExecutionContextRef,validateExecutionBinding,type AccountModelCatalog,type ExecutionContextRef,type ExecutionSelection,type NativeBinding,type NativeTurnFact,type UsageObservationV1} from "@dispatcher/domain";
 import {NativeBindingEvents,type NativeTurnObserver} from "./native-binding-events.js";
 import { readNativeCliCatalog, cursorLoginIdentity, type CatalogCliProvider } from "./cli-catalog.js";
 import { readOpenCodeCatalog } from "./opencode-catalog.js";
@@ -57,6 +57,7 @@ export interface CliDiscoveryResult {
 
 export type NormalizedCliEvent =
   | { type: "activity"; summary: string; providerSessionId?: string; executionEvidence?: true }
+  | { type: "usage"; nativeSessionId:string; observedAt:string; metrics:UsageObservationV1["metrics"] }
   | { type: "waiting"; reason: string }
   | { type: "resource";observedAt?:string; state: "RATE_LIMITED" | "QUOTA_EXHAUSTED" | "AUTH_ERROR" | "PROVIDER_DOWN" | "UNKNOWN"; reason: string; remaining?: number; resetsAt?: string; source: "event" | "error"; confidence: "high" | "medium" | "low" }
   | { type: "failure"; reason: string };
@@ -462,11 +463,21 @@ export class StructuredCliAdapter implements AgentAdapter {
     return { sessionId, state: session.state, summary: result?.summary ?? `${this.manifest.displayName} session ${session.state.toLowerCase()}`, artifacts: extractArtifacts(result?.summary ?? "") };
   }
   async usage(sessionId: string): Promise<Record<string, unknown>> {
-    this.require(sessionId);
+    const session=this.require(sessionId);
     const turn = this.turns.get(sessionId);
     const events = turn?.events ? turn.events() : turn?.status() === "completed" ? (await turn.result()).events : [];
     const completed = turn?.status() === "completed" && (await turn.result()).state === "completed";
-    return events.filter((event) => event.type === "resource").at(-1) ?? (completed ? { state: "AVAILABLE", reason: "Native turn completed; remaining quota was not reported", source: "event", confidence: "medium" } : { state: "UNKNOWN", reason: "Provider did not emit a resource signal", source: "probe", confidence: "low" });
+    const resource=events.filter((event) => event.type === "resource").at(-1) ?? (completed ? { state: "AVAILABLE", reason: "Native turn completed; remaining quota was not reported", source: "event", confidence: "medium" } : { state: "UNKNOWN", reason: "Provider did not emit a resource signal", source: "probe", confidence: "low" });
+    const usage=events.findLast(event=>event.type==="usage");
+    if(!completed||!usage||session.providerSessionId!==usage.nativeSessionId||!session.turnId||!session.profileId||!session.execution)return resource;
+    const observation:UsageObservationV1={
+      version:1,eventId:session.turnId+":usage",profileId:session.profileId,runId:session.runId,sessionId:session.id,
+      nativeSessionId:usage.nativeSessionId,turnId:session.turnId,generation:session.execution.generation,attempt:session.execution.attempt,
+      scope:"turn",mode:"snapshot",observedAt:usage.observedAt,collectedAt:new Date().toISOString(),source:"native-result",completeness:"complete",
+      metrics:usage.metrics,
+    };
+    const tokens=Object.fromEntries(usage.metrics.filter(metric=>["input","output","cachedInput"].includes(metric.name)).map(metric=>[metric.name,Number(metric.value)]));
+    return {...resource,tokens,observations:[observation]};
   }
   async diagnostics(sessionId: string): Promise<Record<string, unknown>> {
     const session = this.require(sessionId);

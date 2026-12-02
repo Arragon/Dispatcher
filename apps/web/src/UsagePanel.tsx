@@ -6,7 +6,7 @@ import {api,subscribeToEvents} from "./api.js";
 import {Notice} from "./ui.js";
 interface UsageReport {observations:UsageObservationV1[];totals:Array<{profileId:string;scope:string;name:string;unit:string;value:string}>;errors:Array<{reasonCode:string}>;rangeBasis:string;estimation?:CostEstimateProjection}
 const scopeNames:Record<string,string>={turn:"回合",run:"运行",session:"会话","account-period":"账户周期"};
-const metricNames:Record<string,string>={input:"输入",output:"输出",cachedInput:"缓存输入",reasoningOutput:"推理输出",cost:"实际上报费用",remaining:"账户剩余"};
+const metricNames:Record<string,string>={input:"输入",output:"输出",cachedInput:"缓存输入",cacheWrite:"缓存写入",reasoningOutput:"推理输出",cost:"实际上报费用",remaining:"账户剩余"};
 export function UsagePanel({profileId,runId,sessionId}:{profileId?:string;runId?:string;sessionId?:string}):React.JSX.Element{
  const [from,setFrom]=useState(""),[to,setTo]=useState(""),[range,setRange]=useState<{from?:string;to?:string}>({}),[message,setMessage]=useState("");
  const params=new URLSearchParams({...(profileId?{profileId}:{}),...(runId?{runId}:{}),...(sessionId?{sessionId}:{}),...range});

@@ -139,6 +139,7 @@ export class OpenCodeV2ExecutionBackend implements CliAgentBackend {
      let summary=result.summary??`Native turn ${result.state}`;
      try{const persisted=await this.bounded(emit({state:state==="completed"?"completed":"failed",nativeSessionId:binding.nativeSessionId,nativeMessageId:result.nativeMessageId,...(result.nativeTerminalMessageId?{nativeTurnId:result.nativeTerminalMessageId}:{}),observedAt:new Date().toISOString()}),500);if(!persisted.settled){this.persistenceFailed=true;this.port?.markDisconnected();state="failed";}}catch{state="failed";}
      if(state==="failed")summary="Native OpenCode execution requires reconciliation";
+     if(state==="completed"&&result.usage)events.push({type:"usage",nativeSessionId:binding.nativeSessionId,...result.usage});
      events.push(state==="completed"?{type:"activity",summary,providerSessionId:binding.nativeSessionId,executionEvidence:true}:{type:"failure",reason:summary});
      return {state,summary,providerSessionId:binding.nativeSessionId,events} satisfies CliTurnResult;
     }

@@ -5,10 +5,10 @@ import {OpenCodeV2InteractionPort,type OpenCodeV2Request} from "../src/opencode-
 const workspace=realpathSync(process.cwd()),model={providerID:"provider",id:"model"},at=Date.now();
 const user=(id="msg_receipt",text="literal prompt")=>({id,type:"user",text,time:{created:at}});
 const idle=(outcome="succeeded",id="msg_terminal")=>({id,type:"idle",outcome,time:{created:at}});
-function fixture(host?:"owned"|"external"|"shared"){
+function fixture(host?:"owned"|"external"|"shared",protocolVersion:"2.0.22"|"2.2.0"="2.0.22"){
  let pages:unknown[][]=[[]],active:Record<string,unknown>={},inbox:unknown[]=[],directory=workspace,updated=at;
  const request=vi.fn(async(input:OpenCodeV2Request):Promise<unknown>=>{
-  if(input.path==="/api/info")return {version:"2.0.22",pid:123,urls:[],paths:{tmp:"/tmp"}};
+  if(input.path==="/api/info")return {version:protocolVersion,pid:123,urls:[],paths:{tmp:"/tmp"}};
   if(input.path==="/api/location")return {directory:workspace,project:{id:"project",directory:workspace,canonical:workspace}};
   if(input.path==="/api/session"||input.path==="/api/session/ses_exact")return {data:{id:"ses_exact",projectID:"project",model,permissions:[],location:{directory},time:{created:at,updated}}};
   if(input.path==="/api/session/active")return {data:active};
@@ -18,7 +18,7 @@ function fixture(host?:"owned"|"external"|"shared"){
   if(input.path.endsWith("/message")){const i=Number(input.query?.cursor??0);return {data:pages[i]??[],cursor:{previous:i?String(i-1):null,next:i+1<pages.length?String(i+1):null}};}
   throw new Error("private native diagnostic");
  });
- const port=new OpenCodeV2InteractionPort({profileId:"p",runnerId:"local",nativeStoreRef:"store",workspacePath:workspace,scopeFingerprint:"scope",backendId:"opencode-server-v2",
+ const port=new OpenCodeV2InteractionPort({profileId:"p",runnerId:"local",nativeStoreRef:"store",workspacePath:workspace,scopeFingerprint:"scope",backendId:"opencode-server-v2",protocolVersion,
   ...(host?{server:{pid:123,tmpDirectory:"/tmp",ownership:host==="external"?"external":"owned",shared:host==="shared"}}:{})},{request});
  const start={commandId:"command",executionRefId:"execution",prompt:"literal prompt",model,permissions:[],onBinding:async()=>{}};
  return {port,request,start,setPages:(value:unknown[][])=>{pages=value},setActive:(value:typeof active)=>{active=value},setInbox:(value:unknown[])=>{inbox=value},move:()=>{directory="/different"},changeWatermark:()=>{updated++;}};
@@ -42,6 +42,31 @@ it.each(["owned","external","shared"] as const)("qualifies only the live private
  }
  f.port.markDisconnected();
  expect(f.port.capabilities().historyRead.support).toBe("unknown");
+});
+it("reports tokens for the exact completed 2.2.0 turn with cache and reasoning inclusion",async()=>{
+ const f=fixture("owned","2.2.0");
+ const executionRef={version:1,kind:"managed-worktree",id:"execution",runnerId:"local",repositoryId:"repo",workspaceId:"run",pathRef:"workspace:run",branch:"work",baseRevision:"sha"} as const;
+ const {binding}=await f.port.create({...f.start,executionRef});
+ const first={id:"msg_first",type:"assistant",model,time:{created:at,completed:at},content:[],
+  tokens:{input:10,output:3,reasoning:2,cache:{read:4,write:1}}};
+ const second={...first,id:"msg_second",tokens:{input:13,output:5,reasoning:2,cache:{read:1,write:2}}};
+ f.setPages([[user(),first],[second,idle()]]);
+ expect(await f.port.readTurn(binding,"command")).toMatchObject({state:"succeeded",usage:{
+  observedAt:new Date(at).toISOString(),
+  metrics:[
+   {name:"input",value:"31",unit:"tokens"},
+   {name:"output",value:"12",unit:"tokens"},
+   {name:"cachedInput",value:"5",unit:"tokens",includedIn:"input"},
+   {name:"cacheWrite",value:"3",unit:"tokens",includedIn:"input"},
+   {name:"reasoningOutput",value:"4",unit:"tokens",includedIn:"output"},
+  ],
+ }});
+ for(const changed of [{...second,tokens:undefined},{...second,model:{...model,id:"other"}}]){
+  f.setPages([[user(),first,changed,idle()]]);
+  const result=await f.port.readTurn(binding,"command");
+  expect(result.state).toBe("succeeded");
+  expect(result.usage).toBeUndefined();
+ }
 });
 it("keeps accepted input and native idle observations pending without the exact history terminal",async()=>{
  const f=fixture(),created=await f.port.create(f.start);expect(created.receipt.state).toBe("accepted");expect(await f.port.readTurn(created.binding,"command")).toMatchObject({state:"pending",nativeMessageId:"msg_receipt"});f.setPages([[user()]]);expect((await f.port.readTurn(created.binding,"command")).state).toBe("pending");

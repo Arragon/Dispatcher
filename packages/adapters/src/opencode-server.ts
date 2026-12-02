@@ -5,6 +5,7 @@ import { isAbsolute, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { assessInteractionCapability, isExecutionContextRef, validateExecutionBinding, type AttachEvidence, type AttachRequest, type CapabilityEvidence, type ExecutionContextRef, type HistoryPage, type HistoryRequest, type InteractionCapabilities, type InterruptRequest, type MutationFence, type NativeBinding, type NativeCommandReceipt, type NativeHistoryEntry, type NativeObservation, type NativeQuiescenceRuntime, type NativeTurnFact, type ReleaseEvidence, type ReleaseRequest } from "@dispatcher/domain";
 import {freezeExecutionSelection} from "./execution-selection.js";
+import type { UsageObservationV1 } from "@dispatcher/domain";
 import type { NativeInteractionPort, NativeReadHandle, NativeReadRequest } from "./interaction-contracts.js";
 
 export const opencodeV2ProtocolVersion="2.0.22";
@@ -25,7 +26,14 @@ export interface OpenCodeV2Scope {
 export interface OpenCodeV2Model {providerID:string;id:string;variant?:string}
 export interface OpenCodeV2Permission {action:string;resource:string;effect:"allow"|"deny"|"ask"}
 export interface OpenCodeV2Start {executionRefId:string;executionRef?:ExecutionContextRef;commandId:string;prompt:string;model:OpenCodeV2Model;permissions:OpenCodeV2Permission[];onBinding:(binding:NativeBinding)=>void|Promise<void>;onNativeEvent?:(fact:NativeTurnFact)=>void|Promise<void>;beforePrompt?:()=>void}
-export interface OpenCodeV2TurnResult {state:"pending"|"succeeded"|"failed"|"interrupted";nativeSessionId:string;nativeMessageId:string;nativeTerminalMessageId?:string;summary?:string}
+export interface OpenCodeV2TurnResult {
+  state:"pending"|"succeeded"|"failed"|"interrupted";
+  nativeSessionId:string;
+  nativeMessageId:string;
+  nativeTerminalMessageId?:string;
+  summary?:string;
+  usage?:{observedAt:string;metrics:UsageObservationV1["metrics"]};
+}
 export class OpenCodeV2Error extends Error {constructor(readonly code:string,readonly outcome:"not-created"|"unknown"="unknown"){super(code);this.name="OpenCodeV2Error";}}
 class OpenCodeV2PreSendRejection extends OpenCodeV2Error {constructor(){super("OPENCODE_WRITE_ADMISSION_REJECTED");}}
 function synchronousAdmission(guard:(()=>void)|undefined):void {
@@ -74,6 +82,19 @@ const fingerprint=(value:unknown)=>createHash("sha256").update(JSON.stringify(va
 function model(value:unknown):OpenCodeV2Model {
   const r=record(value);if(!text(r.providerID)||!text(r.id)||r.variant!==undefined&&!text(r.variant))throw new OpenCodeV2Error("OPENCODE_V2_SCHEMA_INVALID");
   return {providerID:r.providerID,id:r.id,...(typeof r.variant==="string"?{variant:r.variant}:{})};
+}
+type NativeTokenCounts = {input:number;output:number;cachedInput:number;cacheWrite:number;reasoningOutput:number};
+const tokenCount = (value:unknown):value is number => typeof value==="number"&&Number.isSafeInteger(value)&&value>=0;
+function recordedTokens(message:Record<string,unknown>,expected:OpenCodeV2Model):NativeTokenCounts|undefined {
+  try {
+    if (!isDeepStrictEqual(model(message.model),expected)) return;
+    const tokens=record(message.tokens),cache=record(tokens.cache);
+    const {input,output,reasoning}=tokens,{read,write}=cache;
+    if(!tokenCount(input)||!tokenCount(output)||!tokenCount(reasoning)||!tokenCount(read)||!tokenCount(write))return;
+    const totalInput=input+read+write,totalOutput=output+reasoning;
+    if(!tokenCount(totalInput)||!tokenCount(totalOutput)||totalInput+totalOutput===0)return;
+    return {input:totalInput,output:totalOutput,cachedInput:read,cacheWrite:write,reasoningOutput:reasoning};
+  } catch { return; }
 }
 function permissions(value:unknown):OpenCodeV2Permission[] {
   if(!Array.isArray(value)||value.length>200)throw new OpenCodeV2Error("OPENCODE_V2_SCHEMA_INVALID");
@@ -331,7 +352,17 @@ export class OpenCodeV2InteractionPort implements NativeInteractionPort {
     await this.handshake(signal,beforeSend);const initial=await this.get(selected,signal,beforeSend),policy=this.policies.get(selected.nativeSessionId);
     if(!policy||!isDeepStrictEqual(initial.model,policy.model)||!isDeepStrictEqual(initial.permissions??[],policy.permissions))throw new OpenCodeV2Error("OPENCODE_NATIVE_POLICY_DRIFT");
     const initialTime=structuredClone(initial.time),pending:OpenCodeV2TurnResult={state:"pending",nativeSessionId:selected.nativeSessionId,nativeMessageId:accepted.nativeMessageId};
-    let found=false,priorTurnContent=false,terminal:{id:string;outcome:"succeeded"|"failed"|"interrupted"}|undefined,summary="",unsettled=false,cursor:string|undefined;
+    let found=false,priorTurnContent=false,terminal:{id:string;outcome:"succeeded"|"failed"|"interrupted";observedAt:string}|undefined,summary="",unsettled=false,cursor:string|undefined;
+    const server=this.configuration.server;
+    const ownedSession=server?.ownership==="owned"&&!server.shared&&this.serverIdentity&&this.executionContexts.has(selected.nativeSessionId);
+    let totals:NativeTokenCounts|undefined=ownedSession&&this.configuration.protocolVersion==="2.2.0"
+      ? {input:0,output:0,cachedInput:0,cacheWrite:0,reasoningOutput:0} : undefined;
+    const addTokens=(message:Record<string,unknown>,complete:boolean)=>{
+      if(!totals)return;
+      const entry=complete&&!terminal?recordedTokens(message,policy.model):undefined;
+      if(!entry){totals=undefined;return;}
+      for(const key of Object.keys(totals) as (keyof NativeTokenCounts)[])totals[key]+=entry[key];
+    };
     const ids=new Set<string>(),cursors=new Set<string>();
     for(let page=0;page<20;page++){
       const response=record(await this.request({method:"GET",path:`/api/session/${selected.nativeSessionId}/message`,query:{limit:"100",...(cursor?{cursor}:{order:"asc"})},...(signal?{signal}:{}),...(beforeSend?{beforeSend}:{})}));
@@ -349,10 +380,11 @@ export class OpenCodeV2InteractionPort implements NativeInteractionPort {
         if(["user","synthetic","skill","model-switched","location-switched","agent-switched"].includes(message.type))throw new OpenCodeV2Error("OPENCODE_EXTERNAL_INPUT_CONFLICT");
         if(message.type==="idle"){
           if(!["succeeded","failed","interrupted"].includes(String(message.outcome)))throw new OpenCodeV2Error("OPENCODE_V2_SCHEMA_INVALID");
-          terminal??={id:message.id,outcome:message.outcome as "succeeded"|"failed"|"interrupted"};
+          terminal??={id:message.id,outcome:message.outcome as "succeeded"|"failed"|"interrupted",observedAt:new Date(time.created).toISOString()};
         }else if(message.type==="assistant"){
           if(!Array.isArray(message.content)||time.completed!==undefined&&(typeof time.completed!=="number"||!Number.isFinite(time.completed)||time.completed<time.created))throw new OpenCodeV2Error("OPENCODE_V2_SCHEMA_INVALID");
           unsettled ||= time.completed===undefined;
+          addTokens(message,time.completed!==undefined);
           for(const value of message.content){const part=record(value);
             if(part.type==="text"&&typeof part.text==="string")summary=(summary+part.text).slice(-2_000);
             else if(part.type==="reasoning"&&typeof part.text==="string")continue;
@@ -362,6 +394,7 @@ export class OpenCodeV2InteractionPort implements NativeInteractionPort {
         }else if(message.type==="shell"||message.type==="compaction"){
           const states=message.type==="shell"?["running","exited","timeout","killed"]:["running","completed","failed"];
           if(!states.includes(String(message.status)))throw new OpenCodeV2Error("OPENCODE_V2_SCHEMA_INVALID");unsettled ||= message.status==="running";
+          if(message.type==="compaction")addTokens(message,message.status==="completed");
         }else if(message.type!=="system")throw new OpenCodeV2Error("OPENCODE_V2_SCHEMA_INVALID");
       }
       if(!pagination.next)break;
@@ -377,14 +410,18 @@ export class OpenCodeV2InteractionPort implements NativeInteractionPort {
     if(this.disconnected)throw new OpenCodeV2Error("OPENCODE_RECONCILIATION_REQUIRED");
     if(!isDeepStrictEqual(current.model,policy.model)||!isDeepStrictEqual(current.permissions??[],policy.permissions))throw new OpenCodeV2Error("OPENCODE_NATIVE_POLICY_DRIFT");
     if(!isDeepStrictEqual(current.time,initialTime)||!found||!terminal||unsettled||active[selected.nativeSessionId]||inbox.data.length||approvals.data.length)return pending;
-    const server=this.configuration.server;
-    if(server?.ownership==="owned"&&!server.shared&&this.serverIdentity&&this.executionContexts.has(selected.nativeSessionId)){
+    if(ownedSession){
       this.verifiedTurnHistory={
         version:1,support:"supported",level:"runtime-verified",scopeFingerprint:this.configuration.scopeFingerprint,
         evidenceRef:fingerprint([this.serverIdentity,selected.nativeSessionId,accepted.nativeMessageId,terminal.id]),verifiedAt:new Date().toISOString(),
       };
     }
-    return {...pending,state:terminal.outcome,nativeTerminalMessageId:terminal.id,...(summary?{summary}:{})};
+    const usage=terminal.outcome==="succeeded"&&totals&&Object.values(totals).every(tokenCount)&&totals.input+totals.output>0
+      ? {observedAt:terminal.observedAt,metrics:Object.entries(totals).map(([name,value])=>({
+        name,value:String(value),unit:"tokens",
+        ...(name==="cachedInput"||name==="cacheWrite"?{includedIn:"input"}:name==="reasoningOutput"?{includedIn:"output"}:{}),
+      }))} : undefined;
+    return {...pending,state:terminal.outcome,nativeTerminalMessageId:terminal.id,...(summary?{summary}:{}),...(usage?{usage}:{})};
   }
 
   private validateCommand(commandId:string,fence:MutationFence):void {

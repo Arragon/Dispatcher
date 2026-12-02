@@ -312,6 +312,11 @@
 - Bind both child `cwd` and `PWD` to the worktree. OpenCode v2 consulted the
   inherited PWD and wrote in Controller's directory despite the correct child
   cwd. Real file verification detected it; normalizing PWD fixed the invocation.
+- OpenCode 2.2.0 records uncached input and visible output counters. The turn
+  ledger includes cache reads and writes in input and reasoning in output.
+  It requires the completed private session's exact model and bounded message
+  history. Missing or ambiguous counters leave the turn's use unknown.
+  [OpenCode 2.2.0 usage source](https://github.com/anomalyco/opencode/blob/v2.2.0/packages/core/src/session/usage.ts)
 - Headless CLI errors can be JSON on stdout with exit code zero. Inspect native
   error records, retain resource evidence across later output, and distinguish
   unavailable model configuration from provider outages. OpenRouter HTTP 402
