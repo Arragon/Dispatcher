@@ -18,7 +18,7 @@ function fixture(routes=""){
  const root=mkdtempSync(join(tmpdir(),"opencode-canonical-"));owned.push(root);
  const workspace=join(root,"workspace"),data=join(root,"data"),executable=join(root,"native"),closed=join(root,"closed"),requests=join(root,"requests");mkdirSync(workspace);mkdirSync(join(data,"opencode"),{recursive:true});
  const database=join(data,"opencode","opencode.db"),db=new DatabaseSync(database);
- db.exec("CREATE TABLE account_state(id TEXT,active_account_id TEXT,active_org_id TEXT);CREATE TABLE account(id TEXT,url TEXT);CREATE TABLE credential(id TEXT,integration_id TEXT,connector_id TEXT,method_id TEXT,active INTEGER,time_updated INTEGER);CREATE TABLE control_account(email TEXT,url TEXT,active INTEGER,time_updated INTEGER)");db.close();vi.stubEnv("XDG_DATA_HOME",data);
+ db.exec("CREATE TABLE account_state(id TEXT,active_account_id TEXT,active_org_id TEXT);CREATE TABLE account(id TEXT,url TEXT);CREATE TABLE credential(id TEXT,integration_id TEXT,connector_id TEXT,method_id TEXT,active INTEGER,time_updated INTEGER);CREATE TABLE control_account(email TEXT,url TEXT,active INTEGER,time_updated INTEGER)");db.close();vi.stubEnv("XDG_DATA_HOME",data);vi.stubEnv("OPENCODE_DB",undefined);
  writeFileSync(executable,`#!${process.execPath}\nconst fs=require('node:fs'),http=require('node:http');const model=${JSON.stringify(model)},location={directory:process.cwd(),project:{id:'native-project',directory:process.cwd(),canonical:process.cwd()}};let reads=0;const server=http.createServer((req,res)=>{const url=new URL(req.url,'http://localhost'),path=url.pathname;fs.appendFileSync(${JSON.stringify(requests)},JSON.stringify({path,query:url.search,authorization:req.headers.authorization,cwd:process.cwd(),pwd:process.env.PWD,pid:process.pid,executable:process.argv[1]})+'\\n');res.setHeader('content-type','application/json');${routes};let response=path==='/api/info'?{version:'2.0.26',pid:process.pid}:path==='/api/location'?location:{location,data:path==='/api/model'?[model]:model};res.end(JSON.stringify(response));});server.listen(0,'127.0.0.1',()=>console.log(JSON.stringify({url:'http://127.0.0.1:'+server.address().port})));process.on('SIGTERM',()=>{fs.writeFileSync(${JSON.stringify(closed)},'closed');server.close(()=>process.exit(0));});`);chmodSync(executable,0o755);
  return {root,workspace,data,executable,closed,requests,database,input:{profile:{id:"account",alias:"A"},executable,context:{...context},workspacePath:workspace}};
 }
@@ -60,6 +60,26 @@ function assertClosed(f:ReturnType<typeof fixture>){expect(readFileSync(f.closed
  it("rejects a relative effective native account path before account, resolver or native I/O",async()=>{
   const f=fixture();vi.stubEnv("XDG_DATA_HOME",relative(process.cwd(),f.data));const queries=vi.spyOn(DatabaseSync.prototype,"prepare");let resolved=false;
   await expect(readOpenCodeCatalog({...f.input,executable:async()=>{resolved=true;return f.executable;}})).rejects.toMatchObject({code:"OPENCODE_CATALOG_UNAVAILABLE"});expect(queries).not.toHaveBeenCalled();expect(resolved).toBe(false);expect(existsSync(f.requests)).toBe(false);
+ });
+ it.each(["absolute", "relative"])("uses the configured OpenCode account database (%s)", async kind => {
+  const f = fixture("if(path==='/api/info'){res.end(JSON.stringify({version:'2.2.0',pid:process.pid}));return;}");
+  const file = "selected.sqlite";
+  const database = kind === "absolute" ? join(f.root, file) : join(f.data, "opencode", file);
+  renameSync(f.database, database);
+  vi.stubEnv("OPENCODE_DB", kind === "absolute" ? database : file);
+
+  await expect(readOpenCodeCatalog(f.input)).resolves.toMatchObject({ freshness: "native-fresh" });
+  expect(existsSync(f.database)).toBe(false);
+  assertClosed(f);
+ });
+ it("rejects an in-memory OpenCode account database before consulting the default file", async () => {
+  const f = fixture();
+  vi.stubEnv("OPENCODE_DB", ":memory:");
+  const queries = vi.spyOn(DatabaseSync.prototype, "prepare");
+
+  await expect(readOpenCodeCatalog(f.input)).rejects.toMatchObject({ code: "OPENCODE_CATALOG_UNAVAILABLE" });
+  expect(queries).not.toHaveBeenCalled();
+  expect(existsSync(f.requests)).toBe(false);
  });
  it("pins physical workspace before resolver and rejects replacement without spawning",async()=>{
   const f=fixture();let resolved=false;

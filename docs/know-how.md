@@ -826,6 +826,10 @@
   a default, effort, entitlement or price. Relative effective account metadata paths
   are unqualified: parent and native child have different cwd. Reject before account
   I/O until the native environment supplies an absolute location; do not rewrite it.
+- An explicit OpenCode `OPENCODE_DB` selects the account database used by the
+  native process. Resolve relative overrides against OpenCode's data directory
+  before fingerprinting metadata. An empty override or `:memory:` leaves no
+  persistent account file to qualify. [OpenCode CLI database paths](https://opencode.ai/docs/cli#paths)
 - A successful native turn with no quota number is recent availability evidence,
   not a numeric balance. Preserve explicit resource/auth failures over completion.
   Verification commands execute independently through Controller's registry;

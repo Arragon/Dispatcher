@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { AccountModelCatalog, ModelCatalogContext } from "@dispatcher/domain";
 import { AdapterContractError } from "./contracts.js";
@@ -66,7 +66,9 @@ function directory(workspacePath: string): string {
 }
 /** Read the qualified SQLite account metadata fields, excluding token and credential values. */
 function accountBinding(database: string): string {
-  const path = realpathSync(database), s = statSync(path), db = new DatabaseSync(path, { readOnly: true });
+  const path = realpathSync(database), s = statSync(path);
+  if (!s.isFile()) throw invalid();
+  const db = new DatabaseSync(path, { readOnly: true });
   try {
     return digest({ path, dev: s.dev, ino: s.ino, state: db.prepare("SELECT id, active_account_id, active_org_id FROM account_state ORDER BY id").all(), accounts: db.prepare("SELECT id, url FROM account ORDER BY id").all(), credentials: db.prepare("SELECT id, integration_id, connector_id, method_id, active, time_updated FROM credential ORDER BY id").all(), control: db.prepare("SELECT email, url, active, time_updated FROM control_account ORDER BY email, url").all() });
   } catch {
@@ -85,8 +87,12 @@ export async function readOpenCodeCatalog(original: { profile: CliAgentProfile; 
     const cancelled = () => { if (signal?.aborted) throw new AdapterContractError("MODEL_CATALOG_CANCELLED", messages.MODEL_CATALOG_CANCELLED); };
     cancelled();
     // Capture ambient account/environment and physical scope before invoking caller code or suspending.
-    const env = childExecutionEnvironment(process.env), database = join(env.XDG_DATA_HOME ?? join(homedir(), ".local", "share"), "opencode", "opencode.db");
-    if (!isAbsolute(database)) throw invalid();
+    const env = childExecutionEnvironment(process.env);
+    const dataDirectory = join(env.XDG_DATA_HOME ?? join(homedir(), ".local", "share"), "opencode");
+    const databaseFile = env.OPENCODE_DB ?? "opencode.db";
+    if (!safeText(databaseFile, 4096) || databaseFile === ":memory:") throw invalid();
+    if (!isAbsolute(databaseFile) && !isAbsolute(dataDirectory)) throw invalid();
+    const database = resolve(dataDirectory, databaseFile);
     const originalDirectory = directory(workspacePath), auth = accountBinding(database);
     const reviewedDirectory = reviewedRepositoryRoot ? directory(reviewedRepositoryRoot) : originalDirectory;
     const assertContext = () => {
