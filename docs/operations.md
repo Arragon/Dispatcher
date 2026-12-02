@@ -645,6 +645,28 @@ requires a new publication review before changing accounts; the legacy reroute c
 returns `INTERACTION_REVIEW_REQUIRED`. Remote Runner requirement enforcement and real native/GUI
 qualification remain unavailable until separately proven.
 
+### Disable native interaction while preserving recovery
+
+An account change or removal can return `ACTIVE_AGENT_PROFILE` while a Run or
+native operation is unresolved. Leave the account entry in place so the original
+Run keeps its binding. Use the normal task controls to finish or cancel work when
+its native source is still available.
+
+To close an owned local runtime, an operator can send
+`POST /api/agents/profiles/{id}/runtime/disconnect` with `{"confirmed":true}`.
+Check the receipt for a closed connection, an exited owned process and drained
+callbacks. Keep any unknown native tool state for reconciliation. The receipt
+preserves the native session and leaves other runtimes alone.
+
+To block new strict dispatches, preview and apply a ConfigPlan with
+`nativeInteraction.enabled` set to `false`. Read back the applied flag. After
+restart, a supported stored binding with no live source remains available for
+inspection with `NATIVE_OUTCOME_UNKNOWN`. Check the original task and session
+before any continuation. The older input and advance routes still enforce the
+session's write guard. Use the same data directory and a compatible binary for
+configuration rollback. Follow the backup and recovery procedure above when
+moving data or recovering an older release.
+
 ## Local result review
 
 For a completed guarded local delivery.none Run, Task details shows the saved
