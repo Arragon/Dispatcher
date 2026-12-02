@@ -15,7 +15,7 @@ import {PiExecutionRuntime} from "./pi-runtime.js";
 import {NativeHistoryService,NativeHistoryError,type NativeHistorySource} from "./native-history.js";
 import {nativeSessionView} from "./native-session-view.js";
 import {NativeSessionRetention} from "./native-session-retention.js";
-import {isGuardedControllerStart,isReadableManagedCodexRun,isReadableManagedOpenCodeRun,isReadableManagedPiRun,isReadableManagedDevinRun,isReadableManagedCopilotRun} from "./start-recovery.js";
+import {isGuardedControllerStart,isReadableManagedCodexRun,isReadableManagedOpenCodeRun,isReadableManagedPiRun,isReadableManagedDevinRun,isReadableManagedCopilotRun,recoveredCodexStopTime} from "./start-recovery.js";
 import {parseNativeModelDefaultReview,qualifyNativeModelDefault,readNativeModelDefaultEvidence} from "./model-defaults.js";
 import {isExecutionContextRef,nativeBindingKey,normalizeNativeBinding,type NativeDriftPolicy,type NativeBinding,type InteractionCapabilities,type NativeResponse,type RunGitDelivery,type ScmDeliverySelection,type MutationFence,type ExecutionContextRef,type NativeControlView,type NativeObservation,type Session,type NativeModelInvocation,type NativeTurnCompletion} from "@dispatcher/domain";
 import {NativeInteractions,InteractionGuardError,type ControllerInteractionOperation,type InteractionPrincipal} from "./native-interactions.js";
@@ -1667,7 +1667,7 @@ export class ControllerService {
         store, resolveCredential: resolveProviderCredential,
         codexBackendFactory: codexRuntime
           ? () => codexRuntime
-          : this.options.codexBackendFactory ?? (() => process.platform === "darwin" ? new CodexCliBackend({ watchParentExit: true }) : undefined),
+          : this.options.codexBackendFactory ?? (() => process.platform === "darwin" ? new CodexCliBackend({ watchParentExit: true, receiptDataDirectory: this.options.dataDirectory }) : undefined),
         ...(this.options.codexNativeReader ? { codexNativeReader: this.options.codexNativeReader } : {}),
         ...(opencodeRuntime?{cliBackendFactory:()=>opencodeRuntime!}:piRuntime?{cliBackendFactory:()=>piRuntime!}:this.options.cliBackendFactory ? { cliBackendFactory: this.options.cliBackendFactory } : {}),
       });
@@ -5850,7 +5850,8 @@ export class ControllerService {
         historyRead.support = "supported";
         historyRead.level = "runtime-verified";
       }
-      return {run,contract,nativeSession};
+      const ownedCodexStoppedAt=recoveredCodexStopTime(this.database,run,this.options.dataDirectory);
+      return {run,contract,nativeSession,...(ownedCodexStoppedAt?{ownedCodexStoppedAt}:{})};
     });
     this.app.get<{Params:{id:string}}>("/api/runs/:id/control",async(request,reply)=>{
       const run=this.database.getEntity<JsonValue>("run",request.params.id) as unknown as Run|undefined;

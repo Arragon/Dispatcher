@@ -343,6 +343,10 @@
 - A macOS Codex CLI owner must outlive abrupt Controller exit long enough to
   interrupt the original child. Use its private IPC disconnect as the trigger
   and keep restart recovery fenced when orderly stop cannot be confirmed.
+  The owner can retain an orderly cancellation in the private Controller data
+  directory after confirming the owned group has drained. The run detail checks
+  the receipt against the original invocation, lease and native session. The
+  Task outcome remains subject to its original reconciliation requirements.
 - Keep the supervised CLI's first native thread ID with its original invocation
   while the turn is active. Recovery can show the matching original session
   after restart. A native turn abort establishes interruption of that turn.

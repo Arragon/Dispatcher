@@ -5,6 +5,7 @@ import {turnExecutionResource} from "./execution-resource.js";
 import {assertSessionModelBinding,freezeExecutionSelection,sessionModel} from "./execution-selection.js";
 import { OwnedProcessGroup } from "./owned-process.js";
 import { SupervisedCodexTurn, type CliLaunch } from "./codex-cli-supervisor.js";
+import { prepareCodexStopReceipt, type CodexOwnerInvocation } from "./codex-cli-stop-receipts.js";
 import { readCodexCatalog, type CodexReadRequest } from "./codex-catalog.js";
 import {readCodexQuota} from "./codex-quota.js";
 import {isExecutionContextRef,validateExecutionBinding,type ModelCatalogContext,type AccountModelCatalog,type UsageObservationV1,type ExecutionContextRef,type ExecutionSelection,type NativeBinding,type NativeTurnFact} from "@dispatcher/domain";
@@ -109,6 +110,7 @@ export interface CodexStartInput {
   executable:string;codexHome:string;workspacePath:string;prompt:string;model?:string;reasoningEffort?:string;providerSessionId?:string;commandId?:string;
   executionRef?:ExecutionContextRef;
   executionSelection?:ExecutionSelection;
+  ownerInvocation?:CodexOwnerInvocation;
   beforePrompt?:()=>void;
   onPromptAccepted?:(receipt:{nativeSessionId:string;nativeTurnId:string;model:string;reasoningEffort?:string})=>void;
   onBinding?:(binding:NativeBinding)=>Promise<void>;
@@ -124,7 +126,7 @@ export interface CodexBackend {
 }
 
 export class CodexCliBackend implements CodexBackend {
-  constructor(private readonly options: { watchParentExit?: boolean } = {}) {}
+  constructor(private readonly options: { watchParentExit?: boolean; receiptDataDirectory?: string } = {}) {}
 
   start(input: CodexStartInput): CodexTurn {
     const common = ["--json", "--skip-git-repo-check"];
@@ -134,8 +136,19 @@ export class CodexCliBackend implements CodexBackend {
       ? ["exec", "resume", ...common, ...model, ...effort, input.providerSessionId, input.prompt]
       : ["exec", ...common, "--sandbox", "workspace-write", ...model, ...effort, "--cd", input.workspacePath, input.prompt];
     const request = { executable: input.executable, codexHome: input.codexHome, workspacePath: input.workspacePath, args };
-    return this.options.watchParentExit ? new SupervisedCodexTurn(request, input.beforePrompt) : spawnDirectCodexCliTurn(request);
+    if (!this.options.watchParentExit) return spawnDirectCodexCliTurn(request);
+    const stopReceipt = this.options.receiptDataDirectory && input.ownerInvocation
+      ? prepareCodexStopReceipt(this.options.receiptDataDirectory, input.ownerInvocation) : undefined;
+    return new SupervisedCodexTurn({ ...request, ...(stopReceipt ? { stopReceipt } : {}) }, input.beforePrompt);
   }
+}
+
+function ownerInvocation(session: AdapterSession): CodexOwnerInvocation | undefined {
+  const { turnId, runId, id, profileId, execution } = session;
+  if (turnId && profileId && execution?.leaseId) return {
+    invocationId: turnId, runId, sessionId: id, profileId,
+    execution: { generation: execution.generation, attempt: execution.attempt, leaseId: execution.leaseId },
+  };
 }
 
 /** Direct child handle, used inside the isolated CLI owner and by standalone adapters. */
@@ -378,12 +391,14 @@ export class CodexAdapter implements AgentAdapter {
     const nativeOptions=observer?this.nativeEvents.startOptions(session,observer,"codex",()=>{assertAdapterWriteAdmission(request.beforeCreate);assertAdapterWriteAdmission(request.beforeSend);},"codex-thread"):undefined;
     try{assertAdapterWriteAdmission(request.beforeSend);}
     catch(error){this.update(session.id,{state:"FAILED"});throw new AdapterStartError("not-created",(error as AdapterContractError).code,"Native creation admission rejected before Codex invocation");}
+    const invocation=this.backend instanceof CodexCliBackend?ownerInvocation(session):undefined;
     const backendInput:CodexStartInput={
       executable: this.profile.executable ?? "codex",
       codexHome: this.profile.codexHome,
       workspacePath: request.workspacePath,
       ...(typeof session.executionSelection?.nativeParameters.reasoningEffort==="string" ? {reasoningEffort:session.executionSelection.nativeParameters.reasoningEffort}:{}),
       prompt: request.prompt ?? "Inspect the task context and report readiness.",
+      ...(invocation?{ownerInvocation:invocation}:{}),
       ...(model?{model}:{}),
       ...(nativeOptions&&observer?{...nativeOptions,onNativeEvent:observer,executionRef:session.executionRef!,executionSelection:selection!,commandId:this.require(session.id).nativeInvocationId!,
         onPromptAccepted:receipt=>{
@@ -441,7 +456,10 @@ export class CodexAdapter implements AgentAdapter {
     if (!session.providerSessionId) throw new AdapterContractError("SESSION_NOT_RESUMABLE", "Codex did not return a provider session id");
     const model=sessionModel(session);
     assertAdapterWriteAdmission(beforeSend);
-    const turnStartedAt=new Date().toISOString();this.store.save({ ...session, state: "STARTING",turnId:randomUUID(),turnStartedAt,updatedAt:turnStartedAt });
+    const turnStartedAt=new Date().toISOString();
+    const pending: AdapterSession = { ...session, state: "STARTING",turnId:randomUUID(),turnStartedAt,updatedAt:turnStartedAt };
+    this.store.save(pending);
+    const invocation=this.backend instanceof CodexCliBackend?ownerInvocation(pending):undefined;
     assertAdapterWriteAdmission(beforeSend);
     const turn = this.backend.start({
       executable: this.profile.executable ?? "codex",
@@ -450,6 +468,7 @@ export class CodexAdapter implements AgentAdapter {
       ...(typeof session.executionSelection?.nativeParameters.reasoningEffort==="string" ? {reasoningEffort:session.executionSelection.nativeParameters.reasoningEffort}:{}),
       prompt: message,
       providerSessionId: session.providerSessionId,
+      ...(invocation?{ownerInvocation:invocation}:{}),
       ...(model?{model}:{}),
       ...(this.backend instanceof CodexCliBackend ? { beforePrompt: () => { this.assertCliAdmission(); assertAdapterWriteAdmission(beforeSend); } } : {}),
     });

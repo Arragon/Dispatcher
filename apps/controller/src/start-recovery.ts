@@ -1,7 +1,7 @@
 import {isDeepStrictEqual} from "node:util";
 import {isExecutionContextRef,normalizeNativeBinding,validateExecutionBinding,type Run,type Session} from "@dispatcher/domain";
-import type {AdapterSession} from "@dispatcher/adapters";
-import {InteractionStore,type DispatcherDatabase,type JsonValue} from "@dispatcher/persistence";
+import {readCodexStopReceipt,type AdapterSession} from "@dispatcher/adapters";
+import {InteractionStore,ModelInvocationStore,type DispatcherDatabase,type JsonValue} from "@dispatcher/persistence";
 import {contentHash} from "./task-publications.js";
 
 /** Read-only qualification of this Controller's unbound local start journal. */
@@ -28,6 +28,24 @@ export function isGuardedControllerStart(database:DispatcherDatabase,run:Run):bo
     if(adapter&&(adapter.id!==run.sessionId||adapter.runId!==run.id||adapter.profileId!==run.profileId||adapter.backendId!==selection.backendId||adapter.workspacePath!==run.worktree||adapter.nativeBinding||adapter.executionRef||adapter.nativeIdentityIssue||!isDeepStrictEqual(adapter.executionSelection,selection)||!isDeepStrictEqual(adapter.execution,{generation:run.generation,attempt:run.attempt,leaseId:run.leaseId})))return false;
     return true;
   }catch{return false;}
+}
+
+/** The receipt is an observation about the interrupted process, independent of the Task outcome. */
+export function recoveredCodexStopTime(database:DispatcherDatabase,run:Run,dataDirectory:string):string|undefined {
+  if (run.state!=="RUNNER_UNAVAILABLE" || run.recoveryReason!=="NATIVE_OUTCOME_UNKNOWN" || run.providerId!=="codex" ||
+      run.executionSelection?.backendId!=="codex-exec-json" || !run.providerSessionId || !isGuardedControllerStart(database,run)) return;
+
+  const session=database.getEntity<JsonValue>("adapter-session",run.sessionId) as unknown as AdapterSession|undefined;
+  if (!session?.modelInvocationId || session.turnId!==session.modelInvocationId || session.providerSessionId!==run.providerSessionId) return;
+  const invocation=new ModelInvocationStore(database).get(session.modelInvocationId);
+  const execution={generation:run.generation,attempt:run.attempt,leaseId:run.leaseId};
+  if (!invocation || invocation.id!==session.modelInvocationId || invocation.sessionId!==run.sessionId || invocation.runId!==run.id ||
+      invocation.profileId!==run.profileId || invocation.backendId!=="codex-exec-json" || !isDeepStrictEqual(invocation.execution,execution) ||
+      invocation.nativeSessionId!==undefined&&invocation.nativeSessionId!==run.providerSessionId) return;
+
+  return readCodexStopReceipt(dataDirectory,{
+    invocationId:invocation.id,runId:run.id,sessionId:run.sessionId,profileId:run.profileId,execution,
+  },run.providerSessionId,invocation.invokedAt)?.completedAt;
 }
 
 /** Checks stored agreement only; provider wrappers decide which bound shapes are readable. */

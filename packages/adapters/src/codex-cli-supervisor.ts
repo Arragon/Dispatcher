@@ -3,8 +3,9 @@ import { fileURLToPath } from "node:url";
 import { childExecutionEnvironment } from "@dispatcher/shared";
 import { AdapterContractError, AdapterStartError, assertAdapterWriteAdmission } from "./contracts.js";
 import type { CodexStartInput, CodexTurn, CodexTurnResult, NormalizedCodexEvent } from "./codex.js";
+import type { CodexStopReceiptDestination } from "./codex-cli-stop-receipts.js";
 
-export type CliLaunch = Pick<CodexStartInput, "executable" | "codexHome" | "workspacePath"> & { args: string[] };
+export type CliLaunch = Pick<CodexStartInput, "executable" | "codexHome" | "workspacePath"> & { args: string[]; stopReceipt?: CodexStopReceiptDestination };
 export type CliOwnerCommand = { type: "start"; request: CliLaunch } | { type: "cancel" };
 export type CliOwnerEvent =
   | { type: "ready" }
