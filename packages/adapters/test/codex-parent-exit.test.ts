@@ -1,0 +1,79 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { expect, it, vi } from "vitest";
+import type * as Codex from "../src/codex.js";
+
+it.runIf(process.platform === "darwin")("does not launch after admission changes while the owner starts", async () => {
+  const worktree = mkdtempSync(join(tmpdir(), "codex-owner-admission-"));
+  const marker = join(worktree, "started");
+  writeFileSync(join(worktree, "exec"), `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "started");`);
+  const path = new URL("../dist/codex.js", import.meta.url).href;
+  const { CodexAdapter, CodexCliBackend } = await import(path) as typeof Codex;
+  const adapter = new CodexAdapter({ id: "fixture", alias: "Fixture", executable: process.execPath, codexHome: worktree },
+    new CodexCliBackend({ watchParentExit: true }));
+  let checks = 0;
+  try {
+    await expect(adapter.start({
+      runId: "fixture", workspacePath: worktree, beforeSend: () => { if (++checks > 1) throw Error("revoked"); },
+    })).rejects.toMatchObject({ creationOutcome: "not-created", code: "NATIVE_WRITE_ADMISSION_REJECTED" });
+    expect(checks).toBe(2);
+    expect(existsSync(marker)).toBe(false);
+    expect(adapter.hasActiveOperations()).toBe(false);
+  } finally {
+    await adapter.stopOwnedCliTurns();
+    rmSync(worktree, { recursive: true, force: true });
+  }
+});
+
+it.runIf(process.platform === "darwin")("interrupts the original Codex tool after the owning Controller dies", async () => {
+  const worktree = mkdtempSync(join(tmpdir(), "codex-parent-exit-"));
+  const ready = join(worktree, "started.json");
+  const late = join(worktree, "late.txt");
+  const adapter = new URL("../dist/codex.js", import.meta.url).href;
+  const tool = `
+    const fs = require("node:fs");
+    fs.writeFileSync(${JSON.stringify(ready)}, JSON.stringify({ pid: process.pid, cli: process.ppid }));
+    setTimeout(() => fs.writeFileSync(${JSON.stringify(late)}, "late write"), 1600);
+  `;
+  writeFileSync(join(worktree, "exec"), `
+    const { spawn } = require("node:child_process");
+    console.log(JSON.stringify({ type: "thread.started", thread_id: "known-thread" }));
+    const tool = spawn(process.execPath, ["-e", ${JSON.stringify(tool)}], { detached: true, stdio: "ignore" });
+    process.once("SIGINT", () => tool.kill("SIGTERM"));
+    tool.once("exit", () => process.exit(1));
+  `);
+  const parent = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { CodexCliBackend } from ${JSON.stringify(adapter)};
+    const turn = new CodexCliBackend({ watchParentExit: true }).start({
+      executable: process.execPath, codexHome: process.cwd(), workspacePath: process.cwd(), prompt: "fixture"
+    });
+    await turn.ready?.();
+    await turn.result();
+  `], { cwd: worktree, stdio: "ignore" });
+  const closed = once(parent, "close");
+  const isAlive = (pid: number) => {
+    try { process.kill(pid, 0); return true; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; throw error; }
+  };
+  let started: { pid: number; cli: number } | undefined;
+  try {
+    await vi.waitFor(() => { started = JSON.parse(readFileSync(ready, "utf8")) as typeof started; });
+    expect(isAlive(started!.pid)).toBe(true);
+    expect(parent.kill("SIGKILL")).toBe(true);
+    expect(await closed).toEqual([null, "SIGKILL"]);
+    await delay(1800);
+    expect(existsSync(late)).toBe(false);
+    expect([started!.pid, started!.cli].every(pid => !isAlive(pid))).toBe(true);
+  } finally {
+    if (parent.exitCode === null && parent.signalCode === null) parent.kill("SIGKILL");
+    await closed;
+    if (started) for (const pid of [started.pid, started.cli]) {
+      if (isAlive(pid)) process.kill(pid, "SIGKILL");
+    }
+    rmSync(worktree, { recursive: true, force: true });
+  }
+});

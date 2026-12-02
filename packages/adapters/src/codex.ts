@@ -4,6 +4,7 @@ import {readReadyTurnResult,rememberTurnResult,usageSnapshotUnavailable,type Pas
 import {turnExecutionResource} from "./execution-resource.js";
 import {assertSessionModelBinding,freezeExecutionSelection,sessionModel} from "./execution-selection.js";
 import { OwnedProcessGroup } from "./owned-process.js";
+import { SupervisedCodexTurn, type CliLaunch } from "./codex-cli-supervisor.js";
 import { readCodexCatalog, type CodexReadRequest } from "./codex-catalog.js";
 import {readCodexQuota} from "./codex-quota.js";
 import {isExecutionContextRef,validateExecutionBinding,type ModelCatalogContext,type AccountModelCatalog,type UsageObservationV1,type ExecutionContextRef,type ExecutionSelection,type NativeBinding,type NativeTurnFact} from "@dispatcher/domain";
@@ -122,22 +123,33 @@ export interface CodexBackend {
 }
 
 export class CodexCliBackend implements CodexBackend {
-  start(input: { executable: string; codexHome: string; workspacePath: string; prompt: string; model?: string; reasoningEffort?: string; providerSessionId?: string }): CodexTurn {
+  constructor(private readonly options: { watchParentExit?: boolean } = {}) {}
+
+  start(input: CodexStartInput): CodexTurn {
     const common = ["--json", "--skip-git-repo-check"];
     const model = input.model ? ["--model", input.model] : [];
     const effort = input.reasoningEffort ? ["-c",`model_reasoning_effort=${JSON.stringify(input.reasoningEffort)}`] : [];
     const args = input.providerSessionId
       ? ["exec", "resume", ...common, ...model, ...effort, input.providerSessionId, input.prompt]
       : ["exec", ...common, "--sandbox", "workspace-write", ...model, ...effort, "--cd", input.workspacePath, input.prompt];
-    return new SpawnedCodexTurn(spawn(input.executable, args, {
-      cwd: input.workspacePath,
-      shell: false,
-      detached: process.platform !== "win32",
-      stdio: ["ignore", "pipe", "pipe"],
-      env: childExecutionEnvironment(process.env, { PWD: input.workspacePath, CODEX_HOME: input.codexHome }),
-    }));
+    const request = { executable: input.executable, codexHome: input.codexHome, workspacePath: input.workspacePath, args };
+    return this.options.watchParentExit ? new SupervisedCodexTurn(request, input.beforePrompt) : spawnDirectCodexCliTurn(request);
   }
 }
+
+/** Direct child handle, used inside the isolated CLI owner and by standalone adapters. */
+export function spawnDirectCodexCliTurn(input: CliLaunch, onEvent?: (event: NormalizedCodexEvent) => void): SpawnedCodexTurn {
+  return new SpawnedCodexTurn(spawn(input.executable, input.args, {
+    cwd: input.workspacePath,
+    shell: false,
+    detached: process.platform !== "win32",
+    stdio: ["ignore", "pipe", "pipe"],
+    env: childExecutionEnvironment(process.env, { PWD: input.workspacePath, CODEX_HOME: input.codexHome }),
+  }), onEvent);
+}
+
+const isOwnedCliTurn = (turn: CodexTurn | undefined): turn is SpawnedCodexTurn | SupervisedCodexTurn =>
+  turn instanceof SpawnedCodexTurn || turn instanceof SupervisedCodexTurn;
 
 class SpawnedCodexTurn implements CodexTurn {
   get processId(): number | undefined { return this.child.pid; }
@@ -151,10 +163,10 @@ class SpawnedCodexTurn implements CodexTurn {
   private readonly ownership:OwnedProcessGroup;
   private readonly retainedEvents:NormalizedCodexEvent[]=[];
   private readonly criticalEvents=new Map<string,NormalizedCodexEvent>();
-  private record(event:NormalizedCodexEvent):void{this.retainedEvents.push(event);if(this.retainedEvents.length>256)this.retainedEvents.shift();if(event.type!=="activity")this.criticalEvents.set(event.type,event);}
+  private record(event:NormalizedCodexEvent):void{this.retainedEvents.push(event);if(this.retainedEvents.length>256)this.retainedEvents.shift();if(event.type!=="activity")this.criticalEvents.set(event.type,event);this.onEvent?.(event);}
   events():NormalizedCodexEvent[]{const events=[...this.retainedEvents];for(const event of this.criticalEvents.values())if(!events.includes(event))events.push(event);while(events.length>256)events.splice(Math.max(0,events.findIndex(event=>event.type==="activity")),1);return structuredClone(events);}
 
-  constructor(private readonly child: ChildProcess) {
+  constructor(private readonly child: ChildProcess, private readonly onEvent?: (event: NormalizedCodexEvent) => void) {
     this.ownership=new OwnedProcessGroup(child);
     this.normalExit=new Promise(resolve=>{
       child.once("exit",(code,signal)=>resolve(signal===null&&(code===0||code===1)));
@@ -265,7 +277,7 @@ export class CodexAdapter implements AgentAdapter {
   private async drainOwnedCliTurns(): Promise<void> {
     const stops: Promise<void>[] = [];
     for (const [sessionId, turn] of this.turns) {
-      if (!(turn instanceof SpawnedCodexTurn)) continue;
+      if (!isOwnedCliTurn(turn)) continue;
       const wasRunning = turn.status() === "running";
       stops.push((async () => {
         // Existing stop uncertainty survives a later close of the CLI's own process.
@@ -283,6 +295,17 @@ export class CodexAdapter implements AgentAdapter {
 
   private assertCliAdmission(): void {
     if (this.cliShutdown) throw new AdapterContractError("CODEX_CLI_SHUTTING_DOWN", "The Controller is stopping local Codex execution");
+  }
+
+  private async awaitCliLaunch(sessionId: string, turn: SupervisedCodexTurn): Promise<void> {
+    try { await turn.ready(); }
+    catch (error) {
+      if (error instanceof AdapterStartError && error.creationOutcome === "not-created") {
+        this.turns.delete(sessionId);
+        this.update(sessionId, { state: "FAILED" });
+      }
+      throw error;
+    }
   }
 
   constructor(
@@ -351,6 +374,7 @@ export class CodexAdapter implements AgentAdapter {
       prompt: request.prompt ?? "Inspect the task context and report readiness.",
       ...(model?{model}:{}),
       ...(nativeOptions&&observer?{...nativeOptions,onNativeEvent:observer,executionRef:session.executionRef!,executionSelection:selection!,commandId:this.require(session.id).nativeInvocationId!}:{}),
+      ...(this.backend instanceof CodexCliBackend ? { beforePrompt: () => { this.assertCliAdmission(); assertAdapterWriteAdmission(request.beforeSend); } } : {}),
     };
     let turn:CodexTurn;
     try{invoked=true;turn=this.backend.start(backendInput);}catch(error){throw localStartFailure(error);}
@@ -361,6 +385,7 @@ export class CodexAdapter implements AgentAdapter {
       if(turn.status()==="completed")return this.finishCurrentTurn(session.id);
       return this.update(session.id,{state:"RUNNING"});
     }
+    if (turn instanceof SupervisedCodexTurn) await this.awaitCliLaunch(session.id, turn);
     session.state = "RUNNING";
     if (turn.processId !== undefined) session.processId = turn.processId;
     try { recordModelInvocation(this.store,session,"start",{id:model??null,options:typeof session.executionSelection?.nativeParameters.reasoningEffort==="string"?{reasoningEffort:session.executionSelection.nativeParameters.reasoningEffort}:{}});this.store.save(session); } catch (error) { await turn.cancel(); throw error; }
@@ -396,8 +421,10 @@ export class CodexAdapter implements AgentAdapter {
       prompt: message,
       providerSessionId: session.providerSessionId,
       ...(model?{model}:{}),
+      ...(this.backend instanceof CodexCliBackend ? { beforePrompt: () => { this.assertCliAdmission(); assertAdapterWriteAdmission(beforeSend); } } : {}),
     });
     this.turns.set(sessionId, turn);
+    if (turn instanceof SupervisedCodexTurn) await this.awaitCliLaunch(sessionId, turn);
     const persisted = { ...this.require(sessionId) }; delete persisted.processId;
     try { recordModelInvocation(this.store,persisted,"input",{id:model??null,options:typeof session.executionSelection?.nativeParameters.reasoningEffort==="string"?{reasoningEffort:session.executionSelection.nativeParameters.reasoningEffort}:{}});this.store.save({ ...persisted, state: "RUNNING", ...(turn.processId !== undefined ? { processId: turn.processId } : {}), updatedAt: new Date().toISOString() }); }
     catch (error) { await turn.cancel(); throw error; }
@@ -419,7 +446,7 @@ export class CodexAdapter implements AgentAdapter {
       assertAdapterWriteAdmission(beforeSend);
       this.cancelled.add(sessionId);
       if (turn) await turn.cancel();
-      if(turn instanceof SpawnedCodexTurn){
+      if(isOwnedCliTurn(turn)){
         const result=await turn.result();assertSessionModelBinding(this.store.load(sessionId),session,result.providerSessionId);this.recordOwnedCompletion(session,turn,result);
         return this.update(sessionId,{state:"CANCELLED",...(result.providerSessionId?{providerSessionId:result.providerSessionId}:{})});
       }
@@ -474,7 +501,7 @@ export class CodexAdapter implements AgentAdapter {
     });
   }
   private recordOwnedCompletion(session:AdapterSession,turn:CodexTurn,result:CodexTurnResult):void {
-    const drain=turn instanceof SpawnedCodexTurn?turn.drainProof():undefined;
+    const drain=isOwnedCliTurn(turn)?turn.drainProof():undefined;
     if(drain&&session.modelInvocationId&&session.profileId&&result.providerSessionId&&session.execution?.leaseId){
       this.store.recordTurnCompletion?.({version:1,invocationId:session.modelInvocationId,sessionId:session.id,runId:session.runId,profileId:session.profileId,backendId:session.backendId,providerSessionId:result.providerSessionId,outcome:result.state,...drain,execution:{generation:session.execution.generation,attempt:session.execution.attempt,leaseId:session.execution.leaseId}});
     }

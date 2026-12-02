@@ -333,6 +333,9 @@
 - Controller shutdown must close compatible Codex CLI admission and drain the
   turns it owns. A proven process stop is recorded against its original
   invocation. The task follows the existing restart reconciliation flow.
+- A macOS Codex CLI owner must outlive abrupt Controller exit long enough to
+  interrupt the original child. Use its private IPC disconnect as the trigger
+  and keep restart recovery fenced when orderly stop cannot be confirmed.
 - ConfigPlan apply must preserve unchanged adapter instances for every provider: replacing
   them drops live process handles. Reject replacement/removal while startup,
   follow-up or cancellation is pending, and keep the typed runtime rejection

@@ -1569,6 +1569,14 @@ Source lookup captures its binding and rechecks closure, registered ownership
 and physical identity after the injected durable-binding lookup, which can itself
 start shutdown synchronously.
 
+The macOS Controller runs each local Codex compatibility CLI turn through a
+separate process that owns the direct child handle. The Controller rechecks
+write admission before issuing the single launch request on their private IPC
+channel. If the channel closes, the owner interrupts that original child and
+drains its owned group using the regular CLI stop path. Results and normal stop
+evidence are returned to a live Controller. Restart preserves an unknown
+outcome for interrupted turns until reconciliation establishes what happened.
+
 The host has no aggregate interaction port. Known-unsent acquisition cleanup
 clears a local host barrier only with a closed/not-created/drained receipt;
 uncertain roots remain retained. Controller composition and actual

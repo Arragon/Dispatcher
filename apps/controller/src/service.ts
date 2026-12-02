@@ -61,6 +61,7 @@ import fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyRequ
 import fastifyStatic from "@fastify/static";
 import {
   CodexAdapter,
+  CodexCliBackend,
   createNativeProfileAdapter,
   nativePrivatePaths,
   probeNativeProfile,
@@ -1615,7 +1616,9 @@ export class ControllerService {
         ...(copilotRuntime?{copilotBackendFactory:()=>copilotRuntime!}:{}),
         ...(devinRuntime?{devinLocalBackendFactory:()=>devinRuntime!}:{}),
         store, resolveCredential: resolveProviderCredential,
-        ...(codexRuntime?{codexBackendFactory:()=>codexRuntime!}:this.options.codexBackendFactory ? { codexBackendFactory: this.options.codexBackendFactory } : {}),
+        codexBackendFactory: codexRuntime
+          ? () => codexRuntime
+          : this.options.codexBackendFactory ?? (() => process.platform === "darwin" ? new CodexCliBackend({ watchParentExit: true }) : undefined),
         ...(this.options.codexNativeReader ? { codexNativeReader: this.options.codexNativeReader } : {}),
         ...(opencodeRuntime?{cliBackendFactory:()=>opencodeRuntime!}:piRuntime?{cliBackendFactory:()=>piRuntime!}:this.options.cliBackendFactory ? { cliBackendFactory: this.options.cliBackendFactory } : {}),
       });
