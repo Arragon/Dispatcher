@@ -10,7 +10,7 @@ import {AdapterContractError,AdapterStartError,assertAdapterWriteAdmission} from
 import type {LocalRuntimeDisconnect,NativeInteractionPort,NativeReadHandle,NativeReadRequest} from "./interaction-contracts.js";
 import type {CodexBackend,CodexStartInput,CodexTurn,CodexTurnResult,NormalizedCodexEvent} from "./codex.js";
 import {freezeExecutionSelection} from "./execution-selection.js";
-import {NativeRequestError,assertNativeRequestChoice,normalizeNativeRequest,type NativePendingRequest,type NativeRequestEvent,type NativeRequestHandle} from "./native-requests.js";
+import {NativeRequestError,assertNativeRequestChoice,normalizeNativeInputQuestion,normalizeNativeRequest,type NativeInputQuestion,type NativePendingRequest,type NativeRequestEvent,type NativeRequestHandle} from "./native-requests.js";
 import {readOwnedNativeVersion} from "./native-version-probe.js";
 
 export const codexAppServerProtocolVersion="0.171.0-alpha.13.2";
@@ -99,7 +99,8 @@ export class CodexStdioTransport implements CodexRpcTransport {
     try{assertDirectory(scope.codexHome,home);assertDirectory(scope.workspacePath,workspace);}
     catch{throw new AdapterStartError("not-created","CODEX_SCOPE_CHANGED","Codex native directory changed during the version probe");}
     admit();
-    return new CodexStdioTransport(spawn(scope.executable,["app-server","--listen","stdio://"],{cwd:scope.workspacePath,shell:false,stdio:["pipe","pipe","pipe"],env:childExecutionEnvironment(process.env,{PWD:scope.workspacePath,CODEX_HOME:scope.codexHome})}),protocolVersion);
+    const args=["app-server","--listen","stdio://",...(protocolVersion===codexAppServerProtocolVersion?["--enable","default_mode_request_user_input"]:[])];
+    return new CodexStdioTransport(spawn(scope.executable,args,{cwd:scope.workspacePath,shell:false,stdio:["pipe","pipe","pipe"],env:childExecutionEnvironment(process.env,{PWD:scope.workspacePath,CODEX_HOME:scope.codexHome})}),protocolVersion);
   }
   request(method:string,params:Record<string,unknown>,signal?:AbortSignal):Promise<unknown> {
     if(this.closed||signal?.aborted)return Promise.reject(new AdapterContractError("CODEX_NATIVE_UNREACHABLE","Codex native connection is unavailable"));
@@ -187,7 +188,7 @@ export interface CodexNativeAuthority {
 
 const hash=(value:unknown)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
 interface Policy {model:string;modelProvider:string;reasoningEffort?:string;sandbox:Record<string,unknown>;approvalPolicy:CodexAppServerScope["approvalPolicy"];approvalsReviewer:"user"}
-interface PendingCallback {binding:NativeBinding;turnId:string;rpc:CodexRpcRequest;request:NativePendingRequest;fence:MutationFence;questionId?:string;state:"pending"|"consumed"}
+interface PendingCallback {binding:NativeBinding;turnId:string;rpc:CodexRpcRequest;request:NativePendingRequest;fence:MutationFence;questionId?:string;question?:NativeInputQuestion;state:"pending"|"consumed"}
 class AppServerTurn implements CodexTurn {
   private completed=false;
   private finishing=false;
@@ -533,7 +534,9 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
       const turn=this.writers.get(params.threadId);
       if(turn?.stopping){rpc.cancel();return;}
       if(turn?.admitting){if(turn.requests.length>=64)throw new Error();turn.requests.push(rpc);return;}
-      if(!turn||turn.status()!=="running"||turn.turnId!==params.turnId||!this.authority||!this.requestSink||!assessInteractionCapability(this.capabilities().nativeApproval,this.scope.scopeFingerprint,"runtime-verified").supported)throw new Error();
+      if(!turn||turn.status()!=="running"||turn.turnId!==params.turnId||!this.authority||!this.requestSink)throw new Error();
+      const scopedInput=rpc.method==="item/tool/requestUserInput"&&this.transport instanceof CodexStdioTransport&&this.transport.protocolVersion===codexAppServerProtocolVersion;
+      if(!scopedInput&&!assessInteractionCapability(this.capabilities().nativeApproval,this.scope.scopeFingerprint,"runtime-verified").supported)throw new Error();
       const ref=this.bindings.get(params.threadId)!;this.binding(ref);
       if(this.authority.prepareIngress&&!preparedFence){
         if(this.requestAdmissions.size>=64)throw new Error();
@@ -546,21 +549,26 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
         this.requestAdmissions.add(work);void work.then(()=>this.requestAdmissions.delete(work),()=>this.requestAdmissions.delete(work));return;
       }
       const fence=structuredClone(preparedFence??this.authority.fenceFor(structuredClone(ref)));this.validateCommand(fence.commandId,fence);this.assertAuthority(ref,fence,"ingress");
-      let type:NativePendingRequest["type"];let tool:string;let questionId:string|undefined;let lifetime=300_000;let allowOnce=true;
+      let type:NativePendingRequest["type"];let tool:string;let questionId:string|undefined;let inputQuestion:NativeInputQuestion|undefined;let lifetime=300_000;let allowOnce=true;
       if(["item/commandExecution/requestApproval","item/fileChange/requestApproval"].includes(rpc.method)){
         if(params.grantRoot!==undefined&&params.grantRoot!==null||params.networkApprovalContext!==undefined&&params.networkApprovalContext!==null||params.additionalPermissions!==undefined&&params.additionalPermissions!==null)throw new Error();
         if(typeof params.startedAtMs!=="number"||!Number.isFinite(params.startedAtMs))throw new Error();type="permission";tool=rpc.method.includes("commandExecution")?"commandExecution":"fileChange";
         if(params.availableDecisions!==undefined){if(!Array.isArray(params.availableDecisions)||params.availableDecisions.length>32)throw new Error();allowOnce=params.availableDecisions.includes("accept");}
       }else if(rpc.method==="item/tool/requestUserInput"){
         if(!Array.isArray(params.questions)||params.questions.length!==1||typeof params.isBlocking!=="boolean")throw new Error();const question=object(params.questions[0]);
-        if(!validText(question.id)||question.isSecret===true)throw new Error();questionId=question.id;type="input";tool="requestUserInput";
+        if(!validText(question.id)||question.isSecret!=null&&question.isSecret!==false)throw new Error();questionId=question.id;type="input";tool="requestUserInput";
+        if(scopedInput){
+          if(question.options!=null&&!Array.isArray(question.options))throw new Error();
+          inputQuestion=normalizeNativeInputQuestion(question.question,(question.options??[]).map(value=>object(value).label));
+          if(!inputQuestion)throw new Error();
+        }
         if(params.autoResolutionMs!==null&&params.autoResolutionMs!==undefined){if(typeof params.autoResolutionMs!=="number"||!Number.isSafeInteger(params.autoResolutionMs)||params.autoResolutionMs<=0)throw new Error();lifetime=Math.min(lifetime,params.autoResolutionMs);}
       }else throw new Error();
       for(const [id,callback] of this.callbacks)if(callback.state!=="pending"||!callback.rpc.isPending()||Date.parse(callback.request.expiresAt)<=Date.now()){callback.rpc.cancel();this.callbacks.delete(id);}
       if(this.callbacks.size>=128)throw new Error();
       if(received.at+lifetime<=Date.now())throw new Error();
       const request=normalizeNativeRequest({version:1,requestId:randomUUID(),revision:hash([rpc.id,rpc.method,rpc.params]),connectionId:this.epoch,connectionEpoch:this.authority.connectionEpoch,type,tool:{name:`codex.${tool}`,scope:type==="permission"?[`execution:${ref.executionRefId}`]:[],risk:"unknown"},options:type==="permission"&&allowOnce?[{id:"accept-once",kind:"allow-once"}]:[],expiresAt:new Date(received.at+lifetime).toISOString(),...(type==="input"?{promptRef:`native-prompt:${randomUUID()}`}:{})});
-      this.callbacks.set(request.requestId,{binding:structuredClone(ref),turnId:params.turnId,rpc,request,fence,...(questionId?{questionId}:{}),state:"pending"});
+      this.callbacks.set(request.requestId,{binding:structuredClone(ref),turnId:params.turnId,rpc,request,fence,...(questionId?{questionId}:{}),...(inputQuestion?{question:inputQuestion}:{}),state:"pending"});
       try{this.requestSink({binding:structuredClone(ref),scopeFingerprint:this.scope.scopeFingerprint,fence:structuredClone(fence),request:structuredClone(request)});}catch{this.callbacks.delete(request.requestId);throw new Error();}
     }catch{if(rpc.isPending())rpc.reject();}
   }
@@ -568,6 +576,11 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
     this.binding(ref);if(!this.authority)throw new NativeRequestError("NATIVE_REQUEST_CONNECTION_CHANGED");
     const key=ref.nativeSessionId;const old=this.requestHandles.get(key);if(old)return old;const selected=structuredClone(ref);
     const handle:NativeRequestHandle={binding:structuredClone(selected),scopeFingerprint:this.scope.scopeFingerprint,connectionId:this.epoch,connectionEpoch:this.authority.connectionEpoch,isConnected:()=>Boolean(this.connection)&&!this.disconnected,
+      inputQuestion:request=>{
+        this.binding(selected);const callback=this.callbacks.get(request.requestId);
+        if(!handle.isConnected()||callback?.state!=="pending"||!callback.question||!callback.rpc.isPending()||Date.parse(callback.request.expiresAt)<=Date.now()||!isDeepStrictEqual(callback.binding,selected)||!isDeepStrictEqual(callback.request,request))return;
+        return structuredClone(callback.question);
+      },
       inspectPending:async(id,input)=>{
         this.binding(selected);if(input.signal.aborted||!validText(input.requestId))throw new NativeRequestError("NATIVE_REQUEST_STATE_UNKNOWN");const callback=this.callbacks.get(id);
         const state=!handle.isConnected()?"unknown":!callback||!isDeepStrictEqual(callback.binding,selected)?"unknown":Date.parse(callback.request.expiresAt)<=Date.now()?"expired":callback.state!=="pending"||!callback.rpc.isPending()?"answered":"pending";

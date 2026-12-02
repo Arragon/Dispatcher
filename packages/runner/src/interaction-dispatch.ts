@@ -41,15 +41,20 @@ export async function dispatchInteraction(commandInput:NativeDispatchCommand,fen
  const checkDeadline=()=>{if(!admissionOpen)throw new InteractionAdmissionError("NATIVE_COMMAND_OUTCOME_UNKNOWN");if(performance.now()>=deadline)throw new InteractionAdmissionError("NATIVE_COMMAND_TIMEOUT");};
  const checkCurrent=()=>{const result:unknown=assertCurrent();if(result!==undefined){void Promise.resolve(result).catch(()=>undefined);throw new InteractionDispatchError("NATIVE_CAPABILITY_UNVERIFIED");}};
  const capability=command.type==="continue"?"sameSessionContinue":command.type==="steer"?"liveSteer":"nativeApproval";
+ const assess=()=>{
+   const pending=source.nativeRequest;
+   if(command.type==="approval"&&command.response.kind==="text"&&pending?.request.type==="input"&&pending.request.requestId===command.requestId&&captureNativeRequestHandle(pending.handle,binding,scope).inputQuestion?.(pending.request))return {supported:true};
+   return assessInteractionCapability(capabilities()[capability],scope,"runtime-verified");
+ };
  const beforeSend=()=>{
    checkDeadline();
-   try{checkCurrent();const assessment=assessInteractionCapability(capabilities()[capability],scope,"runtime-verified");if(!assessment.supported)throw new InteractionDispatchError(assessment.code!);checkCurrent();}
+   try{checkCurrent();const assessment=assess();if(!assessment.supported)throw new InteractionDispatchError(assessment.code!);checkCurrent();}
    catch(error){throw new InteractionAdmissionError(cleanCode((error as {code?:unknown})?.code,"NATIVE_CAPABILITY_UNVERIFIED"));}
    checkDeadline();
  };
  try {
    checkCurrent();
-   const assessment=assessInteractionCapability(capabilities()[capability],scope,"runtime-verified");if(!assessment.supported)return rejected(assessment.code!);
+   const assessment=assess();if(!assessment.supported)return rejected(assessment.code!);
    if(command.type==="continue") {const method=port.continueTurn?.bind(port);if(!method)return rejected("NATIVE_CAPABILITY_UNSUPPORTED");invoke=()=>method(binding,{commandId:command.commandId,fence,message:command.message},beforeSend);}
    else if(command.type==="steer") {const method=port.steer?.bind(port);if(!method)return rejected("NATIVE_CAPABILITY_UNSUPPORTED");invoke=()=>method(binding,{commandId:command.commandId,fence,activeTurnId:command.activeTurnId,message:command.message},beforeSend);}
    else {

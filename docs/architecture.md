@@ -1569,6 +1569,13 @@ Source lookup captures its binding and rechecks closure, registered ownership
 and physical identity after the injected durable-binding lookup, which can itself
 start shutdown synchronously.
 
+The owned Codex App Server can present one non-secret question from a live
+callback in Task Details. Question text and choices stay in the adapter's memory.
+The Controller persists request metadata and checks the current task, run,
+lease, control epoch and original callback before reading a question or sending
+a reply. The callback qualifies only its own text reply. Permission approvals,
+native execution status, and writer stop each require their own evidence.
+
 The macOS Controller runs each local Codex compatibility CLI turn through a
 separate process that owns the direct child handle. The Controller rechecks
 write admission before issuing the single launch request on their private IPC

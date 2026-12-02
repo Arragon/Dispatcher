@@ -5421,12 +5421,15 @@ export class ControllerService {
       return { session: this.sessionView(await pending), canonical: false };
     });
     this.app.get<{Params:{profileId:string;sessionId:string}}>("/api/agents/profiles/:profileId/sessions/:sessionId/requests",async(request,reply)=>{
+      reply.header("Cache-Control","no-store");
       const session=this.database.getEntity<JsonValue>("adapter-session",request.params.sessionId) as unknown as AdapterSession|undefined;
       if(session?.profileId!==request.params.profileId)return reply.code(404).send({code:"SESSION_NOT_FOUND"});
       const principal={...this.principalFor(request),profileId:request.params.profileId};
-      const requests=this.nativeInteractions.listNativeRequests(principal,request.params.sessionId);
       const binding=new InteractionStore(this.database).binding(request.params.sessionId);
-      return {...this.nativeInteractions.nativeRequestAvailability(request.params.sessionId,binding?this.nativePort(binding):undefined),requests};
+      const port=binding?this.nativePort(binding):undefined;
+      const requests=this.nativeInteractions.listNativeRequests(principal,request.params.sessionId,port);
+      const availability=this.nativeInteractions.nativeRequestAvailability(request.params.sessionId,port);
+      return {...(requests.some(item=>item.question)?{supported:true}:availability),requests};
     });
     this.app.post<{Params:{profileId:string;sessionId:string;requestId:string};Body:{fence:MutationFence;choice:NativeResponse["response"]}}>("/api/agents/profiles/:profileId/sessions/:sessionId/requests/:requestId/respond",async(request,reply)=>{
       const session=this.database.getEntity<JsonValue>("adapter-session",request.params.sessionId) as unknown as AdapterSession|undefined;
@@ -5437,7 +5440,7 @@ export class ControllerService {
       if(existing&&existing.state!=="RESERVED")return {receipt:await this.nativeInteractions.respondNativeRequest(principal,request.params.requestId,request.body.choice,request.body.fence)};
       const binding=store.binding(request.params.sessionId),adapter=this.agentAdapters.get(request.params.profileId),port=binding?this.nativePort(binding):undefined;
       const availability=this.nativeInteractions.nativeRequestAvailability(request.params.sessionId,port);
-      if(!availability.supported)return reply.code(409).send({code:availability.code});
+      if(!availability.supported&&request.body.choice.kind!=="text")return reply.code(409).send({code:availability.code});
       return {receipt:await this.nativeInteractions.respondNativeRequest(principal,request.params.requestId,request.body.choice,request.body.fence,port,()=>{
         if(!binding||!port||this.agentAdapters.get(request.params.profileId)!==adapter||this.nativePort(binding)!==port)throw new InteractionGuardError("NATIVE_REQUEST_CONNECTION_CHANGED");
       })};

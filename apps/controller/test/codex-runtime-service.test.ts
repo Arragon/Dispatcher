@@ -217,18 +217,47 @@ it("rejects an unadvertised human command checkpoint before creating an approval
   expect(respond).not.toHaveBeenCalled();
   expect(f.service.database.listEntities("native-request")).toEqual([]);
 });
-async function pendingRequestFixture(){
+async function pendingRequestFixture(kind:"permission"|"input"="permission"){
  const f=await fixture(),a=await f.create("approval-a"),b=await f.create("approval-b");const sa=await f.start(a),sb=await f.start(b),port=f.ports[0]!.port,binding=sa.nativeBinding!,scope=f.ports[0]!.scope.scopeFingerprint,store=new InteractionStore(f.service.database),control=store.control(sa.id)!;
- const now=new Date().toISOString(),event:NativePendingRequest={version:1,requestId:"fixture-request",revision:"fixture-revision",connectionId:"fixture-connection",connectionEpoch:1,type:"permission",tool:{name:"write",scope:[a.executionRef!.pathRef],risk:"high"},options:[{id:"once",kind:"allow-once"}],expiresAt:new Date(Date.now()+60_000).toISOString()};
+ const now=new Date().toISOString(),event:NativePendingRequest={version:1,requestId:"fixture-request",revision:"fixture-revision",connectionId:"fixture-connection",connectionEpoch:1,type:kind,tool:{name:kind==="permission"?"write":"requestUserInput",scope:kind==="permission"?[a.executionRef!.pathRef]:[],risk:"high"},options:kind==="permission"?[{id:"once",kind:"allow-once"}]:[],expiresAt:new Date(Date.now()+60_000).toISOString()};
  const respond=vi.fn<NativeRequestHandle["respond"]>(async(_binding,response)=>({version:1,commandId:response.commandId,state:"accepted",nativeRequestId:event.requestId}));
  const inspect=vi.fn<NativeRequestHandle["inspectPending"]>(async(_binding,request)=>({version:1,requestId:request.requestId,connectionId:event.connectionId,connectionEpoch:1,state:"pending",request:event}));const handle:NativeRequestHandle={binding,scopeFingerprint:scope,connectionId:event.connectionId,connectionEpoch:1,isConnected:()=>true,inspectPending:inspect,respond};
- const capabilities=port.capabilities();vi.spyOn(port,"capabilities").mockReturnValue({...capabilities,nativeApproval:{version:1,support:"supported",level:"runtime-verified",scopeFingerprint:scope,evidenceRef:"fixture-only",verifiedAt:now}});vi.spyOn(port,"requestHandle").mockReturnValue(handle);
- store.saveObservation({sessionId:sa.id,observerGeneration:1,observerSequence:1,controlEpoch:control.epoch,observation:{version:1,id:"fixture-observation",nativeSessionId:binding.nativeSessionId,nativeThreadId:binding.nativeThreadId,scopeFingerprint:scope,observedAt:now,state:"running",pendingTools:"present",pendingApprovals:"present",historyMode:"native-revision",executionRefId:binding.executionRefId}});
+ const capabilities=port.capabilities();vi.spyOn(port,"requestHandle").mockReturnValue(handle);
+ if(kind==="permission"){
+  vi.spyOn(port,"capabilities").mockReturnValue({...capabilities,nativeApproval:{version:1,support:"supported",level:"runtime-verified",scopeFingerprint:scope,evidenceRef:"fixture-only",verifiedAt:now}});
+  store.saveObservation({sessionId:sa.id,observerGeneration:1,observerSequence:1,controlEpoch:control.epoch,observation:{version:1,id:"fixture-observation",nativeSessionId:binding.nativeSessionId,nativeThreadId:binding.nativeThreadId,scopeFingerprint:scope,observedAt:now,state:"running",pendingTools:"present",pendingApprovals:"present",historyMode:"native-revision",executionRefId:binding.executionRefId}});
+ }else{
+  handle.inputQuestion=request=>request.requestId===event.requestId?{text:"Choose a color",choices:["Blue","Orange"]}:undefined;
+  respond.mockImplementation(async(_binding,response,beforeSend)=>{
+   beforeSend?.();
+   return {version:1,commandId:response.commandId,nativeRequestId:response.requestId,state:"unknown"};
+  });
+ }
  const fence:MutationFence={runId:a.id,sessionId:sa.id,commandId:"fixture-answer",generation:1,leaseId:a.leaseId,expectedTaskRevision:1,expectedCurrentRunId:a.id,expectedControlRevision:control.revision,expectedControlEpoch:control.epoch};
  const request=f.service["nativeInteractions"].registerNativeRequest(fence,event,{binding,scopeFingerprint:scope,port});
  const siblingRespond=vi.fn<NativeRequestHandle["respond"]>(),siblingHandle=vi.spyOn(f.ports[1]!.port,"requestHandle").mockReturnValue({...handle,binding:sb.nativeBinding!,scopeFingerprint:f.ports[1]!.scope.scopeFingerprint,respond:siblingRespond});
  return {...f,a,b,sa,sb,port,handle,event,inspect,store,fence,request,respond,siblingRespond,siblingHandle,headers:{authorization:"Bearer fixture-owner"},url:`/api/agents/profiles/p/sessions/${sa.id}/requests`,choice:{kind:"allow" as const,optionId:"once"}};
 }
+it("exposes and replies to an exact live input question without qualifying permissions",async()=>{
+ const f=await pendingRequestFixture("input");
+ expect(f.port.capabilities().nativeApproval.support).toBe("unknown");
+ const result=await f.service.app.inject({url:f.url,headers:f.headers});
+ expect(result.statusCode,result.body).toBe(200);
+ expect(result.headers["cache-control"]).toBe("no-store");
+ const question=result.json().requests[0];
+ expect(question).toMatchObject({id:f.request.id,question:{text:"Choose a color",choices:["Blue","Orange"]},fence:{runId:f.a.id,sessionId:f.sa.id}});
+ expect(JSON.stringify(f.service.database.listEntities("native-request"))).not.toContain("Choose a color");
+ const viewer=f.service["nativeInteractions"].listNativeRequests({id:"viewer",roles:["viewer"],profileId:"p"},f.sa.id,f.port);
+ expect(viewer[0]).not.toHaveProperty("question");
+ const choice={kind:"text",text:"Blue"};
+ const opts={method:"POST" as const,url:`${f.url}/${question.id}/respond`,headers:f.headers,payload:{choice,fence:{...question.fence,commandId:"answer-live-input"}}};
+ const stale=await f.service.app.inject({...opts,payload:{...opts.payload,fence:{...opts.payload.fence,expectedTaskRevision:0}}});
+ expect(stale.statusCode).not.toBe(200);
+ expect(f.respond).not.toHaveBeenCalled();
+ for(let i=0;i<2;i++){const reply=await f.service.app.inject(opts);expect(reply.statusCode,reply.body).toBe(200);expect(reply.json().receipt.state).toBe("unknown");}
+ expect(f.respond).toHaveBeenCalledOnce();
+ expect(f.siblingRespond).not.toHaveBeenCalled();
+});
 it.each(["reference","generation","lease","adapter","closed"] as const)("the captured native authority refuses a changed %s",async drift=>{
  const f=await pendingRequestFixture(),authority=f.factory.mock.calls[0]![1]!,binding=f.sa.nativeBinding!;expect(()=>authority.assert(binding,f.fence,"ingress")).not.toThrow();
  if(drift==="adapter")registry(f.service).set("p",{interaction:f.port} as AgentAdapter);

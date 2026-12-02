@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import type { AdapterSession, AdapterStartOutcome, NativeInteractionPort, NativeObserverContext } from "@dispatcher/adapters";
-import { assertNativeRequestChoice, captureNativeRequestHandle, NativeRequestError, normalizeNativeRequest, type NativePendingRequest, type NativeRequestHandle } from "@dispatcher/adapters";
+import { assertNativeRequestChoice, captureNativeRequestHandle, NativeRequestError, normalizeNativeRequest, type NativeInputQuestion, type NativePendingRequest, type NativeRequestHandle } from "@dispatcher/adapters";
 import { assessInteractionCapability, assessNativeDrift, normalizeNativeDriftPolicy, canMutate, isTerminalRunState, mergeTurnObservation, normalizeNativeBinding, validateExecutionBinding, type CapabilityEvidence, type GuardDecision, type InteractionOperation, type MutationFence, type NativeBinding, type NativeDriftPolicy, type NativeBindingEvent, type NativeCommandReceipt, type NativeObservation, type TaskContract, type TurnObservation, type Run, type Session, type SessionControl } from "@dispatcher/domain";
 import { InteractionStore, InteractionStoreError, RhizaCommandStore,hasRhizaSuccessor, type DispatcherDatabase, type InteractionCommand, type JsonValue } from "@dispatcher/persistence";
 import { NativeRuntime, recoverNativeEvents, createNativeEventCheckpoint, dispatchInteraction as dispatchNativeInteraction, normalizeInteractionCommand, normalizeNativeEvent, reconcileNativeEvents, recordNativeEvent, releaseNativeControl, isSafeNativeMetadataId, reclaimFingerprint, reconcileForReclaim as readForReclaim, type NativeReclaimSource, type ReclaimReport, type NativeDispatchCommand, type NativeDispatchSource, type NativeEventCheckpoint, type NativeEventStream, type NativeHistoryRead, type NativeReleaseSource } from "@dispatcher/runner";
@@ -29,6 +29,7 @@ interface MutationRecord {id:string;sessionId:string;state:"active"|"settled"|"u
 interface NativeRequestRecord {version:1;id:string;profileId:string;fence:MutationFence;binding:NativeBinding;scopeFingerprint:string;request:NativePendingRequest;state:"pending"|"responding"|"consumed"|"expired"|"unknown";commandId?:string;receipt?:NativeCommandReceipt;code?:string}
 interface LiveRequestConnection {original:NativeRequestHandle;captured:NativeRequestHandle;source:NativeDispatchSource}
 const commandOperation=(command:NativeDispatchCommand):InteractionOperation=>command.type==="approval"?(command.response.kind==="reject"?"reject-approval":"approval"):command.type;
+const inputRequestRef=(command:NativeDispatchCommand)=>command.type==="approval"&&command.response.kind==="text"?command.requestRef:undefined;
 
 export class NativeInteractions {
   private readonly store:InteractionStore;
@@ -320,17 +321,20 @@ export class NativeInteractions {
     }
     if(command&&command.state!=="SENDING")throw new InteractionGuardError("NATIVE_COMMAND_OUTCOME_UNKNOWN");
     const principal={id:command.actorId,roles:["operator"],profileId:binding.profileId};
-    const decision=this.evaluateInteraction(principal,operation,fence,command);if(!decision.allowed)throw new InteractionGuardError(decision.code);
+    const context=this.database.getEntity<JsonValue>("native-command-context",command.id) as {requestRef?:string}|undefined;
+    const liveInput=operation==="approval"&&this.hasLiveInput(context?.requestRef,fence);
+    const decision=this.evaluateInteraction(principal,operation,fence,command,false,liveInput);if(!decision.allowed)throw new InteractionGuardError(decision.code);
   }
   acknowledgeTaskRevision(run:Run):void {
     const context=this.laneContext.getStore();
     if(context?.sessionId===run.sessionId)context.taskRevision=this.database.getCanonicalTask<JsonValue>(run.taskId)?.revision??0;
   }
-  assertInteraction(principal:InteractionPrincipal,operation:ControllerInteractionOperation,fence:MutationFence):void {
+  assertInteraction(principal:InteractionPrincipal,operation:ControllerInteractionOperation,fence:MutationFence,requestRef?:string):void {
     const context=this.laneContext.getStore();
     const mutation=!["history","access","collect"].includes(operation);
     if(mutation&&context?.sessionId===fence.sessionId&&context.ownsLane&&context.taskRevision!==undefined&&context.taskRevision!==fence.expectedTaskRevision)throw new InteractionGuardError("STALE_TASK_REVISION");
-    const decision=this.authorizeInteraction(principal,operation,fence);
+    const liveInput=operation==="approval"&&this.hasLiveInput(requestRef,fence);
+    const decision=this.evaluateInteraction(principal,operation,fence,undefined,false,liveInput);
     if(!decision.allowed)throw new InteractionGuardError(decision.code);
     if(context?.sessionId===fence.sessionId&&context.ownsLane&&mutation){context.taskRevision??=fence.expectedTaskRevision;context.mutationAuthorized=true;if(operation==="verify")this.consumeReclaimAction(fence,"verify");}
   }
@@ -935,6 +939,21 @@ export class NativeInteractions {
   }
 
   private nativeRequestKey(sessionId:string,binding:NativeBinding,requestId:string,connection:{connectionId:string;connectionEpoch:number}):string{return createHash("sha256").update(JSON.stringify({sessionId,binding,connectionId:connection.connectionId,connectionEpoch:connection.connectionEpoch,requestId})).digest("hex");}
+  private liveInputQuestion(record:NativeRequestRecord):NativeInputQuestion|undefined {
+    if(record.request.type!=="input"||!["pending","responding"].includes(record.state)||Date.parse(record.request.expiresAt)<=this.now().getTime())return;
+    const live=this.requestConnections.get(record.fence.sessionId);
+    if(!live||!isDeepStrictEqual(live.source.binding,record.binding)||live.source.scopeFingerprint!==record.scopeFingerprint||!isDeepStrictEqual(this.store.binding(record.fence.sessionId),record.binding))return;
+    const observation=this.store.observation(record.fence.sessionId);
+    if(observation&&observation.scopeFingerprint!==record.scopeFingerprint)return;
+    try{
+      if(live.captured.isConnected()&&live.source.port.requestHandle?.(record.binding)===live.original)return live.captured.inputQuestion?.(record.request);
+    }catch{/* A changed host cannot expose its question or authorize a reply. */}
+  }
+  private hasLiveInput(id:string|undefined,fence:MutationFence):boolean {
+    if(!id)return false;
+    const record=this.database.getEntity<JsonValue>("native-request",id) as unknown as NativeRequestRecord|undefined;
+    return Boolean(record&&isDeepStrictEqual({...record.fence,commandId:fence.commandId},fence)&&this.liveInputQuestion(record));
+  }
   private bindRequestCommand(command:NativeDispatchCommand,fence:MutationFence,source?:NativeDispatchSource):NativeDispatchCommand{
     if(command.type!=="approval"||command.requestRef)return command;
     let handle:NativeRequestHandle|undefined;try{handle=source?.port.requestHandle?.(source.binding);}catch{throw new InteractionGuardError("NATIVE_REQUEST_CONNECTION_CHANGED");}
@@ -948,10 +967,11 @@ export class NativeInteractions {
       this.assertNativeAuthority(source.binding,fence,"ingress");
       const observation=this.store.observation(fence.sessionId);
       if(observation&&observation.scopeFingerprint!==source.scopeFingerprint)throw new InteractionGuardError("NATIVE_IDENTITY_CHANGED");
-      const assessment=assessInteractionCapability(source.port.capabilities().nativeApproval,source.scopeFingerprint,"runtime-verified");if(!assessment.supported)throw new InteractionGuardError(assessment.code!);
       const original=source.port.requestHandle?.(source.binding);if(!original)throw new InteractionGuardError("NATIVE_CAPABILITY_UNSUPPORTED");
       const captured=captureNativeRequestHandle(original,source.binding,source.scopeFingerprint);
       if(!captured.isConnected()||request.connectionId!==captured.connectionId||request.connectionEpoch!==captured.connectionEpoch)throw new InteractionGuardError("NATIVE_REQUEST_CONNECTION_CHANGED");
+      const assessment=assessInteractionCapability(source.port.capabilities().nativeApproval,source.scopeFingerprint,"runtime-verified");
+      if(!assessment.supported&&!(request.type==="input"&&captured.inputQuestion?.(request)))throw new InteractionGuardError(assessment.code!);
       const expires=Date.parse(request.expiresAt);if(expires<=this.now().getTime()||expires-this.now().getTime()>86_400_000)throw new InteractionGuardError("NATIVE_REQUEST_EXPIRED");
       const id=this.nativeRequestKey(fence.sessionId,source.binding,request.requestId,request);
       const existing=this.database.getEntity<JsonValue>("native-request",id) as unknown as NativeRequestRecord|undefined;
@@ -986,11 +1006,16 @@ export class NativeInteractions {
     try{assertNativeRequestChoice(record.request,command.response);}catch(error){throw new InteractionGuardError(error instanceof NativeRequestError?error.code:"INVALID_NATIVE_REQUEST_CHOICE");}
     return {record,live};
   }
-  listNativeRequests(principal:InteractionPrincipal,sessionId:string):Array<{id:string;type:NativePendingRequest["type"];tool:NativePendingRequest["tool"];options:NativePendingRequest["options"];expiresAt:string;state:string}> {
+  listNativeRequests(principal:InteractionPrincipal,sessionId:string,port?:NativeInteractionPort):Array<{id:string;type:NativePendingRequest["type"];tool:NativePendingRequest["tool"];options:NativePendingRequest["options"];expiresAt:string;state:string;question?:NativeInputQuestion;fence?:MutationFence}> {
     if(!principal.id||!principal.roles.some(role=>["viewer","operator","admin"].includes(role)))throw new InteractionGuardError("FORBIDDEN");
     const control=this.store.control(sessionId);const adapter=this.database.getEntity<JsonValue>("adapter-session",sessionId) as unknown as AdapterSession|undefined;const run=this.database.getEntity<JsonValue>("run",control?.activeRunId??adapter?.runId??"") as unknown as Run|undefined;
     if(!run)throw new InteractionGuardError("SESSION_OWNER_MISMATCH");this.assertInteraction(principal,"collect",this.fenceFor(run,"native-request-list"));
-    return (this.database.listEntities<JsonValue>("native-request") as unknown as NativeRequestRecord[]).filter(r=>r.fence.sessionId===sessionId).slice(-128).map(r=>({id:r.id,type:r.request.type,tool:structuredClone(r.request.tool),options:structuredClone(r.request.options),expiresAt:r.request.expiresAt,state:r.state==="pending"&&(r.fence.generation!==run.generation||r.fence.leaseId!==run.leaseId||r.fence.expectedControlEpoch!==control?.epoch||Date.parse(r.request.expiresAt)<=this.now().getTime()||!this.requestConnections.get(sessionId)?.captured.isConnected())?"expired":r.state}));
+    return (this.database.listEntities<JsonValue>("native-request") as unknown as NativeRequestRecord[]).filter(r=>r.fence.sessionId===sessionId).slice(-128).map(r=>{
+      const state=r.state==="pending"&&(r.fence.generation!==run.generation||r.fence.leaseId!==run.leaseId||r.fence.expectedControlEpoch!==control?.epoch||Date.parse(r.request.expiresAt)<=this.now().getTime()||!this.requestConnections.get(sessionId)?.captured.isConnected())?"expired":r.state;
+      const live=state==="pending"&&port&&this.requestConnections.get(sessionId)?.source.port===port?this.liveInputQuestion(r):undefined;
+      const question=live&&this.evaluateInteraction(principal,"approval",r.fence,undefined,false,true).allowed?live:undefined;
+      return {id:r.id,type:r.request.type,tool:structuredClone(r.request.tool),options:structuredClone(r.request.options),expiresAt:r.request.expiresAt,state,...(question?{question,fence:structuredClone(r.fence)}:{})};
+    });
   }
   nativeRequestAvailability(sessionId:string,port?:NativeInteractionPort):{supported:boolean;code?:string}{
     if(!port?.requestHandle)return {supported:false,code:"NATIVE_CAPABILITY_UNSUPPORTED"};
@@ -1017,7 +1042,7 @@ export class NativeInteractions {
       this.assertInteraction(principal,"collect",fence);
       command=this.bindRequestCommand(command,fence,this.requestConnections.get(fence.sessionId)?.source);
       const run=this.database.getEntity<JsonValue>("run",fence.runId) as unknown as Run;
-      if(!this.store.command(command.commandId)){this.assertInteraction(principal,commandOperation(command),fence);if(command.type==="approval"){const live=this.requestConnections.get(fence.sessionId);if(!live)throw new InteractionGuardError("NATIVE_REQUEST_NOT_FOUND");this.requestForCommand(command,fence,live.source);}}
+      if(!this.store.command(command.commandId)){this.assertInteraction(principal,commandOperation(command),fence,inputRequestRef(command));if(command.type==="approval"){const live=this.requestConnections.get(fence.sessionId);if(!live)throw new InteractionGuardError("NATIVE_REQUEST_NOT_FOUND");this.requestForCommand(command,fence,live.source);}}
       return this.store.reserveCommand({id:command.commandId,actorId:principal.id,profileId:run.profileId,type:commandOperation(command),fence,semantics:json(command)});
     });
   }
@@ -1033,9 +1058,9 @@ export class NativeInteractions {
       const existing=this.store.command(command.commandId);
       if(!existing||existing.state==="RESERVED") {
         assertSourceCurrent?.();
-        if(command.type==="approval")this.assertInteraction(principal,commandOperation(command),fence);
+        if(command.type==="approval")this.assertInteraction(principal,commandOperation(command),fence,inputRequestRef(command));
         if(!isDeepStrictEqual(this.store.binding(fence.sessionId),source.binding)||source.binding.identityState!=="bound")throw new InteractionGuardError("NATIVE_IDENTITY_CHANGED");
-        if(this.store.observation(fence.sessionId)?.scopeFingerprint!==source.scopeFingerprint)throw new InteractionGuardError("NATIVE_OBSERVATION_SCOPE_CHANGED");
+        this.assertCommandObservation(fence,source.scopeFingerprint,inputRequestRef(command));
         if(command.type==="approval")this.requestForCommand(command,fence,source);
       }
       const reserved=this.reserveInteraction(principal,command,fence);
@@ -1044,7 +1069,7 @@ export class NativeInteractions {
       let pending:ReturnType<NativeInteractions["requestForCommand"]>|undefined;
       const sending=this.database.transaction(()=>{
         assertSourceCurrent?.();
-        this.assertInteraction(principal,commandOperation(command),fence);
+        this.assertInteraction(principal,commandOperation(command),fence,inputRequestRef(command));
         const ingestionFloor=(this.database.getEntity<JsonValue>("native-event-ingestion",fence.sessionId) as {sequence:number}|undefined)?.sequence??0;
         this.database.saveEntity("native-command-context",command.commandId,json({binding,scopeFingerprint:scope,ingestionFloor,...(command.type==="approval"?{requestRef:command.requestRef}:{})}));
         if(command.type==="approval"){pending=this.requestForCommand(command,fence,source);this.database.saveEntity("native-request",pending.record.id,json({...pending.record,state:"responding",commandId:command.commandId}));}
@@ -1054,8 +1079,8 @@ export class NativeInteractions {
         assertSourceCurrent?.();
         const currentBinding=this.store.binding(fence.sessionId);
         if(!isDeepStrictEqual(currentBinding,binding)||source.scopeFingerprint!==scope||!isDeepStrictEqual(source.binding,binding))throw new InteractionGuardError("NATIVE_IDENTITY_CHANGED");
-        if(this.store.observation(fence.sessionId)?.scopeFingerprint!==scope)throw new InteractionGuardError("NATIVE_OBSERVATION_SCOPE_CHANGED");
-        const decision=this.evaluateInteraction(principal,commandOperation(command),fence,sending);if(!decision.allowed)throw new InteractionGuardError(decision.code);
+        this.assertCommandObservation(fence,scope,inputRequestRef(command));
+        const decision=this.evaluateInteraction(principal,commandOperation(command),fence,sending,false,this.hasLiveInput(inputRequestRef(command),fence));if(!decision.allowed)throw new InteractionGuardError(decision.code);
         if(command.type==="steer"&&this.store.observation(fence.sessionId)?.activeTurnId!==command.activeTurnId)throw new InteractionGuardError("STALE_NATIVE_TURN");
         if(command.type==="approval")this.requestForCommand(command,fence,source,true);
       });
@@ -1072,6 +1097,10 @@ export class NativeInteractions {
       });}catch(error){if(pending)throw new InteractionGuardError("NATIVE_REQUEST_PERSISTENCE_FAILED");throw error;}
       return receipt;
     });
+  }
+  private assertCommandObservation(fence:MutationFence,scope:string,requestRef?:string):void {
+    const observation=this.store.observation(fence.sessionId);
+    if(observation?observation.scopeFingerprint!==scope:!this.hasLiveInput(requestRef,fence))throw new InteractionGuardError("NATIVE_OBSERVATION_SCOPE_CHANGED");
   }
   private commandExecution(command:InteractionCommand,receipt:NativeCommandReceipt):NativeCommandOutcome["execution"] {
     let execution:NativeCommandOutcome["execution"]="unconfirmed";

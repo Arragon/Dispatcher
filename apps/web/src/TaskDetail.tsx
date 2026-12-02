@@ -1,5 +1,6 @@
 import {LocalResultReview} from "./LocalResultReview.js";
 import {NativeSessionPanel} from "./NativeSessionPanel.js";
+import {NativeQuestions} from "./NativeQuestions.js";
 import { RoutingDecision } from "./RoutingDecision.js";
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -53,6 +54,7 @@ export function TaskDetail({id,fallback,profiles,onClose,refresh}:{id:string;fal
     {data&&task&&<>
       <dl className="details-grid"><div><dt>任务状态</dt><dd><span className={`status status-${task.state.toLowerCase()}`}>{stateLabel(task.state)}</span></dd></div><div><dt>任务 / 契约版本</dt><dd>{data.revision} / {data.contract?.revision??"未登记"}</dd></div><div><dt>项目</dt><dd>{task.projectId}</dd></div><div><dt>归档版本</dt><dd>{data.archive?.revision??0}{task.archivedAt?" · 已归档":" · 当前项目"}</dd></div></dl>
       <section className="detail-section"><h3>完整任务说明</h3><pre className="task-instructions">{data.document.description??data.contract?.instructions??"历史任务未保存正文"}</pre></section>
+      {run&&run.id===currentId&&run.executionSelection?.backendId==="codex-app-server"&&["ACTIVE","WAITING_USER"].includes(run.state)&&<NativeQuestions key={run.sessionId} run={run} onReply={reload}/>}
       <section className="detail-section"><h3>执行记录</h3><label>查看运行<select value={runId??""} onChange={event=>setAttempt(event.target.value)}><option value="">{currentId?"选择运行":"尚无当前运行"}</option>{runId&&!historyRuns.some(entry=>entry.id===runId)&&<option value={runId}>{runId===currentId?"当前运行":"已选运行"} · {runId}</option>}{historyRuns.map(entry=><option key={entry.id} value={entry.id}>{entry.id===currentId?"当前运行":"历史尝试"} · {entry.id} · {stateLabel(entry.state)}</option>)}</select></label>
       {(historyPageCount > 1 || historyOffset > 0) && <div className="detail-toolbar run-history-pagination" aria-label="执行记录分页">
         <span aria-live="polite">第 {Math.floor(historyOffset / historyPageSize) + 1} 页{historyPageCount > 0 ? ` / ${historyPageCount} 页` : ""} · 共 {historyTotal ?? "未知"} 次</span>
