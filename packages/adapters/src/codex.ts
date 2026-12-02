@@ -54,7 +54,7 @@ export interface CodexDiscoveryResult {
 
 export type NormalizedCodexEvent =
   | { type: "activity"; summary: string }
-  | { type: "usage"; summary: string;observedAt?:string; tokens: { input: number; output: number; cachedInput?: number } }
+  | { type: "usage"; summary: string;observedAt?:string; snapshot?:{revision:number;complete:boolean}; tokens: { input: number; output: number; cachedInput?: number;reasoningOutput?:number } }
   | { type: "waiting"; reason: string }
   | { type: "resource";observedAt?:string; state: "AVAILABLE"|"RATE_LIMITED" | "QUOTA_EXHAUSTED" | "AUTH_ERROR" | "PROVIDER_DOWN" | "UNKNOWN"; reason: string; resetsAt?: string; source: "event" | "error"|"probe"; confidence: "high" | "medium" | "low" }
   | { type: "failure"; reason: string };
@@ -481,8 +481,20 @@ export class CodexAdapter implements AgentAdapter {
     try{events=turn?.events?.()??result?.events??[];}catch{return usageSnapshotUnavailable();}
     const resource=events.findLast(event=>event.type==="resource"),usage=events.findLast(event=>event.type==="usage"),tokens=usage?.tokens;
     const observedAt=usage?.observedAt??session.turnStartedAt??session.createdAt;
-    const observation:UsageObservationV1|undefined=tokens&&session.turnId?{version:1,eventId:`${session.turnId}:usage`,profileId:this.profile.id,runId:session.runId,sessionId:session.id,turnId:session.turnId,scope:"turn",mode:"snapshot",observedAt,collectedAt:observedAt,source:"native-event",completeness:"complete",metrics:[{name:"input",value:String(tokens.input),unit:"tokens"},{name:"output",value:String(tokens.output),unit:"tokens"},...(tokens.cachedInput!==undefined?[{name:"cachedInput",value:String(tokens.cachedInput),unit:"tokens",includedIn:"input"}]:[])]}:undefined;
-    return { ...(resource ?? (result?.state==="completed" ? {state:"AVAILABLE",source:"event",confidence:"medium",reason:"Native turn completed; remaining quota was not reported"} : { state: "UNKNOWN", source: "event", confidence: "low" })),checkedAt:resource?.observedAt??(resource?.source==="probe"?snapshot?.observedAt??observedAt:observedAt), ...(tokens ? { tokens, tokenScope: "latest-turn" } : {}),...(observation?{observations:[observation]}:{}) };
+    const revision=usage?.snapshot;
+    const observation:UsageObservationV1|undefined=tokens&&session.turnId?{
+      version:1,eventId:revision?`${session.turnId}:usage:${revision.revision}`:`${session.turnId}:usage`,
+      profileId:this.profile.id,runId:session.runId,sessionId:session.id,turnId:session.turnId,
+      ...(revision&&session.providerSessionId?{nativeSessionId:session.providerSessionId}:{}),
+      ...(revision&&session.execution?{generation:session.execution.generation,attempt:session.execution.attempt}:{}),
+      scope:"turn",mode:"snapshot",observedAt,collectedAt:observedAt,source:"native-event",completeness:revision?.complete===false?"partial":"complete",
+      metrics:[
+        {name:"input",value:String(tokens.input),unit:"tokens"},{name:"output",value:String(tokens.output),unit:"tokens"},
+        ...(tokens.cachedInput!==undefined?[{name:"cachedInput",value:String(tokens.cachedInput),unit:"tokens",includedIn:"input"}]:[]),
+        ...(tokens.reasoningOutput!==undefined?[{name:"reasoningOutput",value:String(tokens.reasoningOutput),unit:"tokens",includedIn:"output"}]:[]),
+      ],
+    }:undefined;
+    return { ...(resource ?? (result?.state==="completed" ? {state:"AVAILABLE",source:"event",confidence:"medium",reason:"Native turn completed; remaining quota was not reported"} : { state: "UNKNOWN", source: "event", confidence: "low" })),checkedAt:resource?.observedAt??(resource?.source==="probe"?snapshot?.observedAt??observedAt:observedAt), ...(tokens&&revision?.complete!==false ? { tokens, tokenScope: "latest-turn" } : {}),...(observation?{observations:[observation]}:{}) };
   }
   async usageObservations(sessionId:string):Promise<UsageObservationV1[]>{
     return (await this.usage(sessionId)).observations as UsageObservationV1[]??[];

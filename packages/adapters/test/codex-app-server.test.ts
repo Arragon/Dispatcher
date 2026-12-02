@@ -414,10 +414,49 @@ describe("Codex persistent App Server contract",()=>{
     rpc.emit("turn/completed",{threadId:"thread-1",turn:{id:"turn-1",status:"completed",items:[]}});
     expect(await turn.result()).toMatchObject({state:"failed"});await expect(backend.start({...input(),providerSessionId:"thread-1"}).ready!()).rejects.toMatchObject({code:"CODEX_NATIVE_RECONCILIATION_REQUIRED"});
   });
-  it("does not claim App Server token usage until its native token events are supported",async()=>{
+  it("leaves App Server usage unknown when no native token events arrive",async()=>{
     const {backend}=setup();const adapter=new adapters.CodexAdapter({id:"p",alias:"P",codexHome:root},backend);
     adapter.setNativeEventSink(()=>undefined,()=>()=>true);const session=await adapter.start(adapterInput());
     expect(await adapter.usage(session.id)).not.toHaveProperty("tokens");expect(await adapter.usageObservations(session.id)).toEqual([]);
+  });
+  it("reads first-turn App Server snapshots while active and retains the final totals",async()=>{
+    const {rpc,backend}=setup();const adapter=new adapters.CodexAdapter({id:"p",alias:"P",codexHome:root},backend);
+    adapter.setNativeEventSink(()=>undefined,()=>()=>true);
+    const session=await adapter.start(adapterInput());
+    const emit=(inputTokens:number,outputTokens:number,turnId="turn-1")=>rpc.emit("thread/tokenUsage/updated",{
+      threadId:"thread-1",turnId,
+      tokenUsage:{total:{inputTokens,outputTokens,cachedInputTokens:2,reasoningOutputTokens:1},last:{inputTokens:1,outputTokens:1}},
+    });
+    emit(500,500,"other-turn");
+    expect(await adapter.usageObservations(session.id)).toEqual([]);
+    emit(10,5);
+    const [first]=await adapter.usageObservations(session.id);
+    expect(first).toMatchObject({scope:"turn",mode:"snapshot",completeness:"partial",metrics:[
+      {name:"input",value:"10"},{name:"output",value:"5"},{name:"cachedInput",value:"2",includedIn:"input"},{name:"reasoningOutput",value:"1",includedIn:"output"},
+    ]});
+    expect(await adapter.usage(session.id)).not.toHaveProperty("tokens");
+    emit(10,5);
+    emit(9,4);
+    expect(await adapter.usageObservations(session.id)).toEqual([first]);
+    emit(19,8);
+    const [active]=await adapter.usageObservations(session.id);
+    expect(active).toMatchObject({metrics:[{name:"input",value:"19"},{name:"output",value:"8"},expect.anything(),expect.anything()]});
+    expect(active!.eventId).not.toBe(first!.eventId);
+    rpc.emit("turn/completed",{threadId:"thread-1",turn:{id:"turn-1",status:"completed",items:[]}});
+    await adapter.result(session.id);
+    const [final]=await adapter.usageObservations(session.id);
+    expect(final).toMatchObject({completeness:"complete",metrics:active!.metrics});
+    expect(final!.eventId).not.toBe(active!.eventId);
+    expect(Date.parse(final!.observedAt)).toBeGreaterThan(Date.parse(active!.observedAt));
+    expect(await adapter.usage(session.id)).toMatchObject({tokens:{input:19,output:8,cachedInput:2},tokenScope:"latest-turn"});
+
+    rpc.handlers.set("turn/start",()=>({turn:{id:"turn-2",items:[],status:"inProgress"}}));
+    const resumed=backend.start({...input(),providerSessionId:"thread-1",commandId:"second"});
+    await resumed.ready!();
+    emit(50,20,"turn-2");
+    expect(resumed.events?.()).toEqual([]);
+    rpc.emit("turn/completed",{threadId:"thread-1",turn:{id:"turn-2",status:"completed",items:[]}});
+    await resumed.result();
   });
 });
 

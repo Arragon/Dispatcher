@@ -189,6 +189,17 @@ export interface CodexNativeAuthority {
 const hash=(value:unknown)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
 interface Policy {model:string;modelProvider:string;reasoningEffort?:string;sandbox:Record<string,unknown>;approvalPolicy:CodexAppServerScope["approvalPolicy"];approvalsReviewer:"user"}
 interface PendingCallback {binding:NativeBinding;turnId:string;rpc:CodexRpcRequest;request:NativePendingRequest;fence:MutationFence;questionId?:string;question?:NativeInputQuestion;state:"pending"|"consumed"}
+type CodexUsageEvent=Extract<NormalizedCodexEvent,{type:"usage"}>;
+const tokenCount=(value:unknown):value is number=>typeof value==="number"&&Number.isSafeInteger(value)&&value>=0;
+function threadTokenTotals(value:unknown):CodexUsageEvent["tokens"]|undefined {
+  try{
+    const {inputTokens,outputTokens,cachedInputTokens,reasoningOutputTokens}=object(object(value).total);
+    if(!tokenCount(inputTokens)||!tokenCount(outputTokens)||
+        cachedInputTokens!==undefined&&(!tokenCount(cachedInputTokens)||cachedInputTokens>inputTokens)||
+        reasoningOutputTokens!==undefined&&(!tokenCount(reasoningOutputTokens)||reasoningOutputTokens>outputTokens))return;
+    return {input:inputTokens,output:outputTokens,...(cachedInputTokens!==undefined?{cachedInput:cachedInputTokens}:{}),...(reasoningOutputTokens!==undefined?{reasoningOutput:reasoningOutputTokens}:{})};
+  }catch{return;}
+}
 class AppServerTurn implements CodexTurn {
   private completed=false;
   private finishing=false;
@@ -196,6 +207,7 @@ class AppServerTurn implements CodexTurn {
   private resolve!:(result:CodexTurnResult)=>void;
   private readyPromise:Promise<void>=Promise.resolve();
   private readonly received:NormalizedCodexEvent[]=[];
+  private latestUsage?:CodexUsageEvent;
   threadId?:string;
   turnId?:string;
   admitting=false;
@@ -208,16 +220,33 @@ class AppServerTurn implements CodexTurn {
   status():"running"|"completed" {return this.completed?"completed":"running";}
   acceptsEvents():boolean{return !this.completed&&!this.finishing;}
   result():Promise<CodexTurnResult>{return this.outcome;}
-  snapshot():Pick<CodexTurnResult,"events"|"providerSessionId"> {return {events:structuredClone(this.received),...(this.threadId?{providerSessionId:this.threadId}:{})};}
-  events():NormalizedCodexEvent[]{return structuredClone(this.received);}
+  snapshot():Pick<CodexTurnResult,"events"|"providerSessionId"> {return {events:this.events(),...(this.threadId?{providerSessionId:this.threadId}:{})};}
+  events():NormalizedCodexEvent[]{return structuredClone(this.latestUsage?[...this.received.slice(-255),this.latestUsage]:this.received);}
   recordFact(fact:NativeTurnFact):Promise<void>{return this.observe(fact);}
   detachCallbacks():void {delete this.input.onNativeEvent;delete this.input.onBinding;delete this.input.beforePrompt;delete this.input.onPromptAccepted;}
   async cancel():Promise<void>{if(this.completed)return;await this.ready();if(this.completed)return;await this.interrupt();}
   record(event:NormalizedCodexEvent):void {this.received.push(event);if(this.received.length>256)this.received.shift();}
-  finish(state:CodexTurnResult["state"],summary:string):void {
+  recordTokenUsage(value:unknown):void {
+    // Thread totals can represent this turn only when its native thread is new.
+    if(this.input.providerSessionId)return;
+    const tokens=threadTokenTotals(value),previous=this.latestUsage?.tokens;
+    if(!tokens||isDeepStrictEqual(previous,tokens))return;
+    if(previous&&(["input","output","cachedInput","reasoningOutput"] as const).some(key=>
+      previous[key]!==undefined&&tokens[key]!==undefined&&tokens[key]!<previous[key]!))return;
+    this.saveTokenSnapshot(tokens,false);
+  }
+  private saveTokenSnapshot(tokens:CodexUsageEvent["tokens"],complete:boolean):void {
+    const previous=this.latestUsage;
+    const observedAt=new Date(Math.max(Date.now(),previous?.observedAt?Date.parse(previous.observedAt)+1:0)).toISOString();
+    this.latestUsage={type:"usage",summary:"Codex thread token usage",tokens,observedAt,snapshot:{revision:(previous?.snapshot?.revision??0)+1,complete}};
+  }
+  finish(state:CodexTurnResult["state"],summary:string,nativeTerminal=false):void {
     if(!this.acceptsEvents())return;this.finishing=true;
-    const settle=(resultState:CodexTurnResult["state"],resultSummary:string)=>{this.completed=true;this.resolve({state:resultState,summary:resultSummary.slice(0,2000),events:structuredClone(this.received),...(this.threadId?{providerSessionId:this.threadId}:{})});};
-    void this.observe({state:state==="completed"?"completed":state==="waiting"?"waiting":"failed",observedAt:new Date().toISOString(),...(this.threadId?{nativeSessionId:this.threadId}:{}),...(this.turnId?{nativeTurnId:this.turnId}:{})}).then(()=>settle(state,summary),()=>{settle("failed","Native event persistence requires reconciliation");this.persistenceFailed();});
+    const settle=(resultState:CodexTurnResult["state"],resultSummary:string)=>{this.completed=true;this.resolve({state:resultState,summary:resultSummary.slice(0,2000),...this.snapshot()});};
+    void this.observe({state:state==="completed"?"completed":state==="waiting"?"waiting":"failed",observedAt:new Date().toISOString(),...(this.threadId?{nativeSessionId:this.threadId}:{}),...(this.turnId?{nativeTurnId:this.turnId}:{})}).then(()=>{
+      if(nativeTerminal&&this.latestUsage)this.saveTokenSnapshot(this.latestUsage.tokens,true);
+      settle(state,summary);
+    },()=>{settle("failed","Native event persistence requires reconciliation");this.persistenceFailed();});
   }
 }
 
@@ -431,12 +460,13 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
     if(!turn.turnId||!turn.acceptsEvents())return;
     if(method==="turn/completed"){const native=object(params.turn);if(native.id===turn.turnId)this.complete(turn,native);}
     else if(method==="item/completed"&&params.turnId===turn.turnId){const text=readableAgentText(object(params.item));if(text!==undefined)turn.record({type:"activity",summary:text.slice(0,2000)});}
+    else if(method==="thread/tokenUsage/updated"&&params.turnId===turn.turnId)turn.recordTokenUsage(params.tokenUsage);
   }
   private complete(turn:AppServerTurn,native:Record<string,unknown>):void {
     if(!Array.isArray(native.items)||!["completed","interrupted","failed"].includes(String(native.status)))throw new AdapterContractError("CODEX_PROTOCOL_INVALID","Native completion is malformed");
     const final=native.items.map(object).findLast(item=>item.type==="agentMessage");
     this.expireRequests(turn.threadId,turn.turnId);
-    turn.finish(native.status==="completed"?"completed":native.status==="interrupted"?"cancelled":"failed",(final&&readableAgentText(final))??`Codex turn ${String(native.status)}`);
+    turn.finish(native.status==="completed"?"completed":native.status==="interrupted"?"cancelled":"failed",(final&&readableAgentText(final))??`Codex turn ${String(native.status)}`,true);
   }
   readHandle(ref:NativeBinding):NativeReadHandle {const selected=structuredClone(ref);this.binding(selected);return {binding:structuredClone(selected),scopeFingerprint:this.scope.scopeFingerprint,processState:()=>"unknown",inspect:request=>this.inspect(selected,request)};}
   diagnostics(nativeSessionId:string):Record<string,unknown> {return {nativeThreadId:nativeSessionId,nativeSourceKind:this.sources.get(nativeSessionId)??"unknown"};}

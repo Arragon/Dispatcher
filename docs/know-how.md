@@ -1120,6 +1120,11 @@
 - The Codex App Server model ledger records the submitted model and effort
   after the owning backend validates its exact turn/start receipt. Host
   acquisition and thread binding alone do not establish a model invocation.
+- Codex App Server token notifications report thread totals and the latest
+  model request. Only a fresh thread's first turn can use the total directly
+  as a turn snapshot. Keep running snapshots partial and retain the last
+  ordered total after an observed native terminal event. A resumed thread
+  needs its own baseline before its totals can be attributed to a turn.
 - Codex App Server thread.sessionId is the shared session-tree root, while id is
   the individual thread; validate both for the root-only backend before saving a
   binding or reading history. cliVersion is creation metadata, so upgrading the
