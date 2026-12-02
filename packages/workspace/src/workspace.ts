@@ -116,6 +116,29 @@ export class WorkspaceManager {
     const workspace = this.managed.get(resolve(path));
     return workspace ? structuredClone(workspace) : undefined;
   }
+
+  async assertManagedRepository(path: string, repositoryId: string): Promise<string> {
+    const workspace = this.managed.get(path), identity = this.managedRoots.get(path);
+    try {
+      if (!workspace?.repositoryRoot || !identity || workspace.repositoryId !== repositoryId) throw Error("unregistered worktree");
+      const repositoryRoot = await realpath(this.registry.get(repositoryId).root);
+      if (workspace.repositoryRoot !== repositoryRoot || path === repositoryRoot) throw Error("registered repository changed");
+      await assertRepositoryIdentity({root:path,rootIdentity:identity});
+      const git = async (cwd:string,args:string[]) => (await execute("git",["-C",cwd,...args],{
+        timeout:10_000,maxBuffer:256*1024,env:gitInspectionEnvironment(),
+      })).stdout.replace(/\r?\n$/,"");
+      const [top, branch, common, registeredCommon] = await Promise.all([
+        git(path,["rev-parse","--show-toplevel"]),
+        git(path,["branch","--show-current"]),
+        git(path,["rev-parse","--path-format=absolute","--git-common-dir"]),
+        git(repositoryRoot,["rev-parse","--path-format=absolute","--git-common-dir"]),
+      ]);
+      if (await realpath(top) !== path || branch !== workspace.branch || await realpath(common) !== await realpath(registeredCommon)) throw Error("worktree changed");
+      return repositoryRoot;
+    } catch {
+      throw new WorkspacePolicyError("WORKSPACE_IDENTITY_CHANGED", "Worktree is no longer bound to the registered repository");
+    }
+  }
   getForRun(runId:string):WorkspaceHandle|undefined {
     const found=[...this.managed.values()].filter(workspace=>workspace.runId===runId);
     return found.length===1?structuredClone(found[0]!):undefined;

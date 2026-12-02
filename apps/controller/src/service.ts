@@ -3597,13 +3597,17 @@ export class ControllerService {
     const previous=this.database.getEntity<JsonValue>("model-catalog",key) as unknown as {format?:string;scopeRef?:string;catalog?:AccountModelCatalog}|undefined;
     let catalog:AccountModelCatalog;
     try {
+      const managedOpenCode = !remote && workspacePath !== undefined && applied.profile.nativeInteraction?.backendId === "opencode-server-v2";
+      const reviewedRepositoryRoot = managedOpenCode ? await this.workspaces.assertManagedRepository(workspacePath, repositoryId) : undefined;
       const run=remote&&workspacePath?this.database.listEntities<JsonValue>("run").map(value=>value as unknown as Run).find(run=>run.profileId===profileId&&run.worktree===workspacePath&&!isTerminalRunState(run.state)):undefined;
       if(remote&&workspacePath&&!run)throw new AdapterContractError("RUN_CONTEXT_UNAVAILABLE","Remote worktree does not have matching canonical Run authority");
-      catalog=await this.ownedCatalogRead(profileId,()=>remote?this.remoteRequest(profile.runnerId,{type:"native.model_catalog",profileId,repositoryId,reason,...(run?{runId:run.id}:{})},run).then(value=>remoteCatalog(value,{profileId,runnerId:profile.runnerId,providerId:profile.provider})):adapter!.modelCatalog!({...context,workspacePath:workspacePath??repository.root,signal:this.catalogShutdown.signal}));
+      catalog=await this.ownedCatalogRead(profileId,()=>remote?this.remoteRequest(profile.runnerId,{type:"native.model_catalog",profileId,repositoryId,reason,...(run?{runId:run.id}:{})},run).then(value=>remoteCatalog(value,{profileId,runnerId:profile.runnerId,providerId:profile.provider})):adapter!.modelCatalog!({...context,workspacePath:workspacePath??repository.root,...(reviewedRepositoryRoot?{reviewedRepositoryRoot}:{}),signal:this.catalogShutdown.signal}));
+      if (managedOpenCode && await this.workspaces.assertManagedRepository(workspacePath, repositoryId) !== reviewedRepositoryRoot) throw new AdapterContractError("NATIVE_CONTEXT_CHANGED","Registered repository changed during native catalog review");
       if(catalog.profileId!==profileId||catalog.runnerId!==profile.runnerId||catalog.providerId!==profile.provider||!adapter?.manifest.backends.some(backend=>backend.id===catalog.backendId))throw new AdapterContractError("NATIVE_CONTEXT_CHANGED","Native catalog returned a different account or backend context");
     }
     catch (error) {
       if(error instanceof AdapterContractError&&["MODEL_CATALOG_CLEANUP_UNKNOWN","NATIVE_CATALOG_CLEANUP_UNKNOWN"].includes(error.code))this.catalogCleanupUnknown=true;
+      if(error instanceof WorkspacePolicyError&&error.code==="WORKSPACE_IDENTITY_CHANGED")return fallback("NATIVE_CONTEXT_CHANGED",error.message);
       catalog=error instanceof AdapterContractError&&(remote||error.code==="REMOTE_RESULT_INVALID")?fallback(error.code,error.message):error instanceof AdapterContractError && error.code==="NATIVE_VERSION_UNSUPPORTED" ? {...fallback(error.code,"Installed native version does not support the qualified catalog interface"),selectionSupport:"unsupported"} : error instanceof AdapterContractError && error.code==="NATIVE_CONTEXT_CHANGED" ? fallback(error.code,"Native account or configuration changed during the query; refresh before reviewing") : fallback("NATIVE_CATALOG_UNAVAILABLE","Native catalog could not be read; explicit selection is unavailable");
     }
     if(this.stopping)throw new PublicationError("CATALOG_CLOSED",409,"Native catalog admission is closed");

@@ -66,6 +66,16 @@ async function admitNative(f:Awaited<ReturnType<typeof fixture>>){
   for(const entry of catalog.entries)entry.access="account-listed";return catalog;
  });
 }
+it("provides the reviewed repository only for an owned worktree of the registered OpenCode project",async()=>{
+ const f=await fixture();
+ const workspace=await f.service.workspaces.create({repositoryId:"repo",taskId:"catalog",runId:"catalog",attempt:1,baseRef:"main",scopePaths:[]});
+ const adapter=registry(f.service).get("p")!;
+ const catalog=vi.spyOn(adapter,"modelCatalog").mockImplementation(async ctx=>normalizeOpenCodeCatalog([{providerID:"provider",id:"model",name:"Synthetic",enabled:true,capabilities:{input:["text"],output:["text"]}}],ctx,"catalog-context","opencode-server-v2"));
+ await expect(f.service["modelCatalog"]("p","repo","before-start",workspace.path)).resolves.toMatchObject({freshness:"native-fresh"});
+ expect(catalog).toHaveBeenCalledWith(expect.objectContaining({workspacePath:workspace.path,reviewedRepositoryRoot:f.repo}));
+ await expect(f.service["modelCatalog"]("p","repo","before-start",f.repo)).resolves.toMatchObject({freshness:"unverified",failure:{code:"NATIVE_CONTEXT_CHANGED"}});
+ expect(catalog).toHaveBeenCalledOnce();
+});
 it("observes the original RHIZA OpenCode turn after canonical ACK without consuming a second write admission",async()=>{
  const held=Promise.withResolvers<void>(),entered=vi.fn(()=>held.promise),f=await fixture({turnReadGate:entered});
  try{

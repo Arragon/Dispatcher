@@ -1,5 +1,11 @@
 import type { NativeInteractionPort } from "./interaction-contracts.js";
 import type { NativeBinding, NativeBindingEvent, ExecutionContextRef, TurnObservation, ExecutionSelection, AccountModelCatalog, ModelCatalogContext, AccountQuotaSnapshot,AccountQuotaState, UsageObservationV1,ResourceState } from "@dispatcher/domain";
+export type AdapterModelCatalogContext = ModelCatalogContext & {
+  workspacePath: string;
+  /** Registered physical root proven by the owning Controller for a managed worktree. */
+  reviewedRepositoryRoot?: string;
+  signal?: AbortSignal;
+};
 export type AdapterPlatform = "darwin" | "linux" | "win32";
 export type BackendKind = "sdk" | "api" | "daemon" | "headless-cli" | "pty";
 
@@ -108,7 +114,7 @@ export interface AgentAdapter {
   setNativeEventSink?(sink:NativeEventSink,onBegin:NativeObserverBegin):void;
   /** Existing configured invocation defaults only; this does not qualify native selection. */
   legacyInvocationDefaults?():{backendId:string;model?:string};
-  modelCatalog?(context: ModelCatalogContext & {workspacePath:string;signal?:AbortSignal}): Promise<AccountModelCatalog>;
+  modelCatalog?(context: AdapterModelCatalogContext): Promise<AccountModelCatalog>;
   start(input: AdapterStartInput): Promise<AdapterSession>;
   send(sessionId: string, message: string, beforeSend?:()=>void): Promise<AdapterEvent>;
   pause(sessionId: string, beforeSend?:()=>void): Promise<AdapterSession>;

@@ -75,22 +75,24 @@ function accountBinding(database: string): string {
 }
 
 /** Own a fresh private read-only host and retain no usable result until owned cleanup and context revalidation. */
-export async function readOpenCodeCatalog(original: { profile: CliAgentProfile; executable: string | (() => Promise<string>); backendId?: string; context: ModelCatalogContext; workspacePath: string; signal?: AbortSignal }): Promise<AccountModelCatalog> {
+export async function readOpenCodeCatalog(original: { profile: CliAgentProfile; executable: string | (() => Promise<string>); backendId?: string; context: ModelCatalogContext; workspacePath: string; reviewedRepositoryRoot?: string; signal?: AbortSignal }): Promise<AccountModelCatalog> {
   try {
-    const { signal, workspacePath } = original, profile = structuredClone(original.profile), context = { ...original.context }, backendId = original.backendId ?? "opencode-cli-json";
+    const { signal, workspacePath, reviewedRepositoryRoot } = original, profile = structuredClone(original.profile), context = { ...original.context }, backendId = original.backendId ?? "opencode-cli-json";
     const executableSource = original.executable, resolveExecutable = typeof executableSource === "function" ? executableSource.bind(original) : undefined;
     scope(context, backendId, profile.id); backend(backendId);
     if (!safeText(workspacePath, 4096) || !isAbsolute(workspacePath)) throw changed();
+    if (reviewedRepositoryRoot !== undefined && (backendId !== "opencode-server-v2" || context.reason !== "before-start" || !safeText(reviewedRepositoryRoot,4096) || !isAbsolute(reviewedRepositoryRoot))) throw changed();
     const cancelled = () => { if (signal?.aborted) throw new AdapterContractError("MODEL_CATALOG_CANCELLED", messages.MODEL_CATALOG_CANCELLED); };
     cancelled();
     // Capture ambient account/environment and physical scope before invoking caller code or suspending.
     const env = childExecutionEnvironment(process.env), database = join(env.XDG_DATA_HOME ?? join(homedir(), ".local", "share"), "opencode", "opencode.db");
     if (!isAbsolute(database)) throw invalid();
     const originalDirectory = directory(workspacePath), auth = accountBinding(database);
+    const reviewedDirectory = reviewedRepositoryRoot ? directory(reviewedRepositoryRoot) : originalDirectory;
     const assertContext = () => {
       cancelled();
       try {
-        if (directory(workspacePath) !== originalDirectory || accountBinding(database) !== auth) throw changed();
+        if (directory(workspacePath) !== originalDirectory || reviewedRepositoryRoot && directory(reviewedRepositoryRoot) !== reviewedDirectory || accountBinding(database) !== auth) throw changed();
       } catch { throw changed(); }
     };
     const resolved = resolveExecutable ? await resolveExecutable() : executableSource;
@@ -131,9 +133,9 @@ export async function readOpenCodeCatalog(original: { profile: CliAgentProfile; 
         });
       });
       assertLive();
-      const get = async (path: string, located = true) => {
+      const get = async (path: string, located: string | false = workspacePath) => {
         assertLive();
-        const url = new URL(path, origin); if (located) url.searchParams.set("location[directory]", workspacePath);
+        const url = new URL(path, origin); if (located) url.searchParams.set("location[directory]", located);
         const response = await fetch(url, { signal: abort.signal, redirect: "error", headers: { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}` } });
         assertLive(); if (!response.ok) throw invalid();
         const reader = response.body?.getReader(); if (!reader) throw invalid(); let size = 0, body = ""; const decoder = new TextDecoder();
@@ -149,9 +151,9 @@ export async function readOpenCodeCatalog(original: { profile: CliAgentProfile; 
         if (info.pid !== child.pid) throw invalid();
         return version;
       };
-      const locationIdentity = (value: unknown) => {
+      const locationIdentity = (value: unknown, expectedDirectory = originalDirectory) => {
         const location = object(value);
-        if (directory(text(location.directory)) !== originalDirectory) throw invalid();
+        if (directory(text(location.directory)) !== expectedDirectory) throw invalid();
         const project = object(location.project), id = text(project.id, 512);
         const supplied: Record<string, string> = { id };
         // Native canonical/directory fields may identify a repository root rather than this worktree.
@@ -160,6 +162,14 @@ export async function readOpenCodeCatalog(original: { profile: CliAgentProfile; 
       };
       const version = verifyInfo(await get("/api/info", false));
       const location = await get("/api/location"), projectIdentity = locationIdentity(location), projectId = text(object(location.project).id, 512);
+      const reviewedProject = async (root: string) => {
+        const registered = await get("/api/location", root), project = object(registered.project);
+        const identity = locationIdentity(registered, reviewedDirectory);
+        const canonical = object(location.project).canonical;
+        if (project.id !== projectId || !safeText(canonical,512) || project.canonical !== canonical) throw changed();
+        return identity;
+      };
+      const reviewedProjectIdentity = reviewedRepositoryRoot ? await reviewedProject(reviewedRepositoryRoot) : projectIdentity;
       const locatedData = (result: Record<string, unknown>) => {
         const where = object(result.location); if (directory(text(where.directory)) !== originalDirectory) throw invalid();
         if (where.project !== undefined) {
@@ -179,8 +189,9 @@ export async function readOpenCodeCatalog(original: { profile: CliAgentProfile; 
       if (digest(models) !== digest(again)) throw changed();
       if (verifyInfo(await get("/api/info", false)) !== version) throw changed();
       if (locationIdentity(await get("/api/location")) !== projectIdentity) throw changed();
+      if (reviewedRepositoryRoot && await reviewedProject(reviewedRepositoryRoot) !== reviewedProjectIdentity) throw changed();
       assertLive();
-      const contextFingerprint = digest({ profileId: profile.id, backendId, executable: originalExecutable, runnerId: context.runnerId, repositoryId: context.repositoryId, executionContextRef: context.executionContextRef, physicalProject: originalDirectory, nativeProject: projectIdentity, auth, defaultModel: nativeDefault, modelConfiguration: models });
+      const contextFingerprint = digest({ profileId: profile.id, backendId, executable: originalExecutable, runnerId: context.runnerId, repositoryId: context.repositoryId, executionContextRef: context.executionContextRef, physicalProject: reviewedDirectory, nativeProject: reviewedProjectIdentity, auth, defaultModel: nativeDefault, modelConfiguration: models });
       candidate = normalizeOpenCodeCatalog(models, context, contextFingerprint, backendId);
       if (nativeDefault !== undefined && nativeDefault !== null && !candidate.entries.some(entry => entry.id === selector(nativeDefault))) throw invalid();
       assertLive();

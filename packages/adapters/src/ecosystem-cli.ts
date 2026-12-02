@@ -21,12 +21,13 @@ import {
   validateManifest,
   type AdapterEvent,
   type AdapterManifest,
+  type AdapterModelCatalogContext,
   type AdapterResult,
   type AdapterSession,
   type AgentAdapter,
 } from "./contracts.js";
 import { MemorySessionStore, startSessionId, type SessionStore } from "./generic.js";
-import {isExecutionContextRef,validateExecutionBinding,type AccountModelCatalog,type ModelCatalogContext,type ExecutionContextRef,type ExecutionSelection,type NativeBinding,type NativeTurnFact} from "@dispatcher/domain";
+import {isExecutionContextRef,validateExecutionBinding,type AccountModelCatalog,type ExecutionContextRef,type ExecutionSelection,type NativeBinding,type NativeTurnFact} from "@dispatcher/domain";
 import {NativeBindingEvents,type NativeTurnObserver} from "./native-binding-events.js";
 import { readNativeCliCatalog, cursorLoginIdentity, type CatalogCliProvider } from "./cli-catalog.js";
 import { readOpenCodeCatalog } from "./opencode-catalog.js";
@@ -308,12 +309,13 @@ export class StructuredCliAdapter implements AgentAdapter {
     this.nativeEvents=new NativeBindingEvents(store);
   }
 
-  async modelCatalog(context: ModelCatalogContext & { workspacePath: string;signal?:AbortSignal }): Promise<AccountModelCatalog> {
+  async modelCatalog(context: AdapterModelCatalogContext): Promise<AccountModelCatalog> {
     if (!this.definition.catalogProvider) return { profileId: context.profileId, runnerId: context.runnerId, providerId: this.manifest.id, backendId: this.manifest.backends[0]!.id, contextFingerprint: "unsupported", revision: "unsupported", fetchedAt: new Date().toISOString(), freshness: "unverified", source: "cli-query", selectionSupport: "unsupported", entries: [], failure: { code: "MODEL_CATALOG_UNSUPPORTED", message: "This native CLI does not expose a qualified model catalog and per-run selection" } };
     if (this.definition.catalogProvider === "opencode") {
       const profile = structuredClone(this.profile), captured = { ...context }, backendId = this.backendId;
       const resolver = this.definition.resolveExecutable?.bind(this.definition, profile), fallback = profile.executable ?? this.definition.defaultExecutable;
-      return readOpenCodeCatalog({ profile, executable: resolver ?? (() => Promise.resolve(fallback)), backendId, context: captured, workspacePath: captured.workspacePath, ...(captured.signal ? { signal: captured.signal } : {}) });
+      return readOpenCodeCatalog({ profile, executable: resolver ?? (() => Promise.resolve(fallback)), backendId, context: captured, workspacePath: captured.workspacePath,
+        ...(captured.reviewedRepositoryRoot ? {reviewedRepositoryRoot:captured.reviewedRepositoryRoot} : {}), ...(captured.signal ? { signal: captured.signal } : {}) });
     }
     const environment = await this.environment();
     return readNativeCliCatalog({ provider: this.definition.catalogProvider, profile: this.profile, executable: await this.executable(), context, workspacePath: context.workspacePath, ...(environment ? { environment } : {}),...(context.signal?{signal:context.signal}:{}) });

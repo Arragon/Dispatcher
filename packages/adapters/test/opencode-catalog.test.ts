@@ -100,6 +100,27 @@ function assertClosed(f:ReturnType<typeof fixture>){expect(readFileSync(f.closed
   expect(await readOpenCodeCatalog(f.input)).toMatchObject({freshness:"native-fresh",entries:[{id:"provider/native/model",access:"unconfirmed"}]});
   assertClosed(f);
  });
+ it.each(["same project","changed model","foreign project"] as const)("revalidates managed OpenCode catalog from the reviewed repository (%s)",async scenario=>{
+  const f=fixture(`
+   const target=url.searchParams.get('location[directory]');
+   if(target){const cwd=require('node:path').basename(target);const canonical=require('node:path').join(require('node:path').dirname(target),'workspace');
+    const details={directory:target,project:{id:cwd==='managed'&&${JSON.stringify(scenario)}==='foreign project'?'another-project':'native-project',directory:target,canonical}};
+    const visible=cwd==='managed'&&${JSON.stringify(scenario)}==='changed model'?{...model,name:'Changed native configuration'}:model;
+    res.end(JSON.stringify(path==='/api/location'?details:{location:{directory:target},data:path==='/api/model'?[visible]:visible}));return;
+   }`);
+  const repositoryRoot=realpathSync(f.workspace),worktree=join(realpathSync(f.root),"managed");
+  mkdirSync(worktree);
+  const input={...f.input,workspacePath:repositoryRoot,backendId:"opencode-server-v2"};
+  const reviewed=await readOpenCodeCatalog(input);
+  const effective=readOpenCodeCatalog({...input,workspacePath:worktree,reviewedRepositoryRoot:repositoryRoot,context:{...input.context,reason:"before-start"}});
+  if(scenario==="foreign project")await expect(effective).rejects.toMatchObject({code:"NATIVE_CONTEXT_CHANGED"});
+  else {
+   const actual=await effective;
+   if(scenario==="same project")expect(actual).toMatchObject({contextFingerprint:reviewed.contextFingerprint,revision:reviewed.revision});
+   else expect(actual.revision).not.toBe(reviewed.revision);
+  }
+  assertClosed(f);
+ });
  it.each([
   ["wrong PID","if(path==='/api/info'){res.end(JSON.stringify({version:'2.0.26',pid:process.pid+1}));return;}","OPENCODE_CATALOG_UNAVAILABLE"],
   ["late PID change","if(path==='/api/info'&&reads>0){res.end(JSON.stringify({version:'2.0.26',pid:process.pid+1}));return;}if(path==='/api/model')reads++;","OPENCODE_CATALOG_UNAVAILABLE"],

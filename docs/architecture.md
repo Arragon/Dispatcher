@@ -767,13 +767,19 @@ read-only app-server RPCs; Cursor, Qoder CN, Grok and Antigravity use fixed,
 bounded native CLI queries. OpenCode uses an owned private v2 service with
 read-only model/location RPCs, native schema/version qualification and mandatory
 process cleanup. OpenCode account binding reads native SQLite metadata without
-credential values; changes to its native schema fail closed. Its catalog/account
-schema stays pinned to 2.0.26 independently of execution protocol qualification.
+credential values; changes to its native schema fail closed. Catalog/account
+metadata is qualified for exact versions 2.0.26 and 2.2.0.
 The owning Adapter supplies its actual standalone/server backend; both the context
 fingerprint and revision include it. OpenCode reads capture logical scope, account
 environment and physical workspace before executable resolution, spawn the captured
 physical executable, pin native project/PID and double model snapshots, then recheck
 physical/account/executable context after confirmed owned cleanup before returning.
+For managed OpenCode dispatch, the Controller verifies that the worktree still
+belongs to the registered Git repository. The adapter checks both native
+locations and matches their project ID and canonical directory. The reviewed
+fingerprint keeps the registered root identity and incorporates the account,
+model inventory and default observed from the actual worktree. Existing
+selection comparison rejects any of those facts changing before execution.
 Catalog revisions
 hash content and account, native configuration and project fingerprints,
 excluding retrieval time. CLI reads fence native account/configuration state
