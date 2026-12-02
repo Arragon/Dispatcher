@@ -188,7 +188,22 @@ export interface CodexNativeAuthority {
 
 const hash=(value:unknown)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
 interface Policy {model:string;modelProvider:string;reasoningEffort?:string;sandbox:Record<string,unknown>;approvalPolicy:CodexAppServerScope["approvalPolicy"];approvalsReviewer:"user"}
-interface PendingCallback {binding:NativeBinding;turnId:string;rpc:CodexRpcRequest;request:NativePendingRequest;fence:MutationFence;questionId?:string;question?:NativeInputQuestion;state:"pending"|"consumed"}
+interface InputReplyConfirmation {
+  responseHash: string;
+  settle(confirmed: boolean): void;
+}
+interface PendingCallback {
+  binding: NativeBinding;
+  turnId: string;
+  itemId: string;
+  rpc: CodexRpcRequest;
+  request: NativePendingRequest;
+  fence: MutationFence;
+  questionId?: string;
+  question?: NativeInputQuestion;
+  replyConfirmation?: InputReplyConfirmation;
+  state: "pending" | "consumed";
+}
 type CodexUsageEvent=Extract<NormalizedCodexEvent,{type:"usage"}>;
 const tokenCount=(value:unknown):value is number=>typeof value==="number"&&Number.isSafeInteger(value)&&value>=0;
 function threadTokenTotals(value:unknown):CodexUsageEvent["tokens"]|undefined {
@@ -272,6 +287,7 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
   private observationSequence=0;
   private requestSink?:(event:NativeRequestEvent)=>void;
   private readonly callbacks=new Map<string,PendingCallback>();
+  private readonly inputReceiptThreads = new Set<string>();
   private readonly closedTurns=new Set<string>();
   private readonly requestHandles=new Map<string,NativeRequestHandle>();
   private readonly commands=new Map<string,{signature:string;result:Promise<NativeCommandReceipt>}>();
@@ -410,9 +426,24 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
       const admit=()=>{if(this.disconnected||!turn.acceptsEvents())throw new AdapterContractError("CODEX_NATIVE_RECONCILIATION_REQUIRED","Native event continuity was lost");if(input.providerSessionId)this.binding(this.bindings.get(input.providerSessionId)!);assertAdapterWriteAdmission(input.beforePrompt);this.assertScope();};
       const previous=input.providerSessionId?this.policies.get(input.providerSessionId):undefined;
       const selectedModel=input.model??previous?.model;const selectedEffort=input.reasoningEffort??previous?.reasoningEffort;
+      const startTransport = !input.providerSessionId && this.authority && this.requestSink
+        ? await this.runtime()
+        : undefined;
+      const subscribeToInputReceipts = startTransport instanceof CodexStdioTransport &&
+        startTransport.protocolVersion === codexAppServerProtocolVersion;
       // The owned server already starts in this workspace. An explicit start cwd can persist project trust.
-      const response=object(await this.request(input.providerSessionId?"thread/resume":"thread/start",{...(input.providerSessionId?{threadId:input.providerSessionId,excludeTurns:true,cwd:this.workspace}:{ephemeral:false,allowProviderModelFallback:false}),approvalPolicy:this.scope.approvalPolicy,approvalsReviewer:"user",sandbox:this.scope.sandbox,...(selectedModel?{model:selectedModel}:{}),...(previous?{modelProvider:previous.modelProvider}:{}),...(selectedEffort?{config:{model_reasoning_effort:selectedEffort}}:{})},undefined,admit,()=>{creationAttempted=true;}));
+      const threadOptions = input.providerSessionId
+        ? { threadId: input.providerSessionId, excludeTurns: true, cwd: this.workspace }
+        : { ephemeral: false, allowProviderModelFallback: false, ...(subscribeToInputReceipts ? { experimentalRawEvents: true } : {}) };
+      const response = object(await this.request(input.providerSessionId ? "thread/resume" : "thread/start", {
+        ...threadOptions,
+        approvalPolicy: this.scope.approvalPolicy, approvalsReviewer: "user", sandbox: this.scope.sandbox,
+        ...(selectedModel ? { model: selectedModel } : {}),
+        ...(previous ? { modelProvider: previous.modelProvider } : {}),
+        ...(selectedEffort ? { config: { model_reasoning_effort: selectedEffort } } : {}),
+      }, undefined, admit, () => { creationAttempted = true; }));
       const thread=this.validateThread(response.thread,input.providerSessionId);turn.threadId=String(thread.id);
+      if (subscribeToInputReceipts) this.inputReceiptThreads.add(turn.threadId);
       const binding:NativeBinding={version:1,product:"codex",region:"global",profileId:this.scope.profileId,backendId:this.backendId,runnerId:this.scope.runnerId,nativeStoreRef:this.scope.nativeStoreRef,nativeSessionId:turn.threadId,nativeThreadId:turn.threadId,identityState:"bound",executionRefId:this.scope.executionRefId};
       this.registerBinding(binding);
       await this.persistMetadata(()=>input.onBinding!(structuredClone(binding)));
@@ -446,6 +477,10 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
   private notification(method:string,value:unknown):void {
     if(this.disconnected)return;
     try{
+      if (method === "rawResponseItem/completed") {
+        this.observeInputReply(value);
+        return;
+      }
       this.assertScope();
       const params=object(value);if(!validText(params.threadId))return;
       if(method==="serverRequest/resolved")for(const callback of this.callbacks.values())if(callback.binding.nativeThreadId===params.threadId&&callback.rpc.id===params.requestId){callback.state="consumed";callback.rpc.cancel();}
@@ -455,6 +490,28 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
         this.applyNotification(turn,method,params);
       }
     }catch{this.markDisconnected();}
+  }
+  private observeInputReply(value: unknown): void {
+    if (!value || typeof value !== "object" || !("item" in value)) return;
+    const params = value as Record<string, unknown>;
+    const item = params.item as Record<string, unknown> | undefined;
+    if (item?.type !== "function_call_output") return;
+
+    for (const callback of this.callbacks.values()) {
+      const confirmation = callback.replyConfirmation;
+      if (!confirmation || callback.itemId !== item.call_id ||
+          callback.binding.nativeThreadId !== params.threadId || callback.turnId !== params.turnId) continue;
+      this.assertScope();
+      const output = item.output;
+      const text = typeof output === "string" ? output :
+        Array.isArray(output) && output.length === 1 && output[0]?.type === "input_text" ? output[0].text : undefined;
+      if (typeof text !== "string") continue;
+      try {
+        if (hash(JSON.parse(text)) === confirmation.responseHash) confirmation.settle(true);
+      } catch {
+        // An invalid tool output cannot establish that the original reply was received.
+      }
+    }
   }
   private applyNotification(turn:AppServerTurn,method:string,params:Record<string,unknown>):void {
     if(!turn.turnId||!turn.acceptsEvents())return;
@@ -555,7 +612,13 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
     if(threadId&&turnId){if(this.closedTurns.size>=1024&&!this.closedTurns.has(hash([threadId,turnId])))throw new AdapterContractError("CODEX_REQUEST_LIMIT","Native turn retention limit reached");this.closedTurns.add(hash([threadId,turnId]));}
     for(const turn of this.turns)for(const request of turn.requests)if(threadId===undefined||(request.params as Record<string,unknown>).threadId===threadId&&(turnId===undefined||(request.params as Record<string,unknown>).turnId===turnId))request.cancel();
     for(const turn of this.turns)if(threadId===undefined||turn.threadId===threadId&&(turnId===undefined||turn.turnId===turnId)){turn.stopping=true;for(const request of turn.requests)request.cancel();turn.requests.length=0;}
-    for(const callback of this.callbacks.values())if(threadId===undefined||callback.binding.nativeThreadId===threadId&&(turnId===undefined||callback.turnId===turnId)){callback.state="consumed";callback.rpc.cancel();}
+    for (const callback of this.callbacks.values()) {
+      if (threadId !== undefined && (callback.binding.nativeThreadId !== threadId ||
+          (turnId !== undefined && callback.turnId !== turnId))) continue;
+      callback.state = "consumed";
+      callback.rpc.cancel();
+      callback.replyConfirmation?.settle(false);
+    }
   }
   private nativeRequest(original:CodexRpcRequest,preparedFence?:MutationFence):void {
     let rpc=original;
@@ -600,11 +663,11 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
         }
         if(params.autoResolutionMs!==null&&params.autoResolutionMs!==undefined){if(typeof params.autoResolutionMs!=="number"||!Number.isSafeInteger(params.autoResolutionMs)||params.autoResolutionMs<=0)throw new Error();lifetime=Math.min(lifetime,params.autoResolutionMs);}
       }else throw new Error();
-      for(const [id,callback] of this.callbacks)if(callback.state!=="pending"||!callback.rpc.isPending()||Date.parse(callback.request.expiresAt)<=Date.now()){callback.rpc.cancel();this.callbacks.delete(id);}
+      for(const [id,callback] of this.callbacks)if(!callback.replyConfirmation&&(callback.state!=="pending"||!callback.rpc.isPending()||Date.parse(callback.request.expiresAt)<=Date.now())){callback.rpc.cancel();this.callbacks.delete(id);}
       if(this.callbacks.size>=128)throw new Error();
       if(received.at+lifetime<=Date.now())throw new Error();
       const request=normalizeNativeRequest({version:1,requestId:randomUUID(),revision:hash([rpc.id,rpc.method,rpc.params]),connectionId:this.epoch,connectionEpoch:this.authority.connectionEpoch,type,tool:{name:`codex.${tool}`,scope:type==="permission"?[`execution:${ref.executionRefId}`]:[],risk:"unknown"},options:type==="permission"&&allowOnce?[{id:"accept-once",kind:"allow-once"}]:[],expiresAt:new Date(received.at+lifetime).toISOString(),...(type==="input"?{promptRef:`native-prompt:${randomUUID()}`}:{})});
-      this.callbacks.set(request.requestId,{binding:structuredClone(ref),turnId:params.turnId,rpc,request,fence,...(questionId?{questionId}:{}),...(inputQuestion?{question:inputQuestion}:{}),state:"pending"});
+      this.callbacks.set(request.requestId,{binding:structuredClone(ref),turnId:params.turnId,itemId:params.itemId,rpc,request,fence,...(questionId?{questionId}:{}),...(inputQuestion?{question:inputQuestion}:{}),state:"pending"});
       try{this.requestSink({binding:structuredClone(ref),scopeFingerprint:this.scope.scopeFingerprint,fence:structuredClone(fence),request:structuredClone(request)});}catch{this.callbacks.delete(request.requestId);throw new Error();}
     }catch{if(rpc.isPending())rpc.reject();}
   }
@@ -639,9 +702,36 @@ export class CodexAppServerBackend implements CodexBackend,NativeInteractionPort
       assertPending();
       // Compare-and-consume is synchronous with the original callback, without resume or a blanket grant.
       callback.state="consumed";
-      try{callback.rpc.respond(callback.request.type==="permission"?{decision:request.response.kind==="allow"?"accept":"decline"}:{answers:request.response.kind==="text"?{[callback.questionId!]:{answers:[request.response.text]}}:{}});}catch{this.markDisconnected();}
-      // JSON-RPC responses have no decision acknowledgement. Resolution alone may also mean cancellation.
+      const response = callback.request.type === "permission"
+        ? { decision: request.response.kind === "allow" ? "accept" : "decline" }
+        : { answers: request.response.kind === "text" ? { [callback.questionId!]: { answers: [request.response.text] } } : {} };
+      if (request.response.kind === "text" && this.inputReceiptThreads.has(selected.nativeThreadId!)) {
+        if (await this.sendInputForConfirmation(callback, response)) {
+          return { version: 1, commandId: request.commandId, state: "accepted", nativeRequestId: request.requestId, nativeTurnId: callback.turnId };
+        }
+      } else {
+        try { callback.rpc.respond(response); } catch { this.markDisconnected(); }
+      }
+      // JSON-RPC resolution alone can also mean cancellation.
       return {version:1,commandId:request.commandId,state:"unknown",nativeRequestId:request.requestId,code:"CODEX_RESPONSE_OUTCOME_UNKNOWN"};
+    });
+  }
+  private sendInputForConfirmation(callback: PendingCallback, response: Record<string, unknown>): Promise<boolean> {
+    return new Promise(resolve => {
+      const settle = (confirmed: boolean) => {
+        clearTimeout(timer);
+        delete callback.replyConfirmation;
+        resolve(confirmed);
+      };
+      // Leave room within the runner's five-second command receipt deadline.
+      const timer = setTimeout(() => settle(false), 3_000);
+      callback.replyConfirmation = { responseHash: hash(response), settle };
+      try {
+        callback.rpc.respond(response);
+      } catch {
+        settle(false);
+        this.markDisconnected();
+      }
     });
   }
   private unknownDisconnect():LocalRuntimeDisconnect {return {version:1,connection:"unknown",ownedRoot:"unknown",callbacks:"unknown",backgroundTools:"unknown",nativeSessionDeleted:false};}

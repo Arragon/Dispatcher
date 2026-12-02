@@ -933,6 +933,11 @@
   A new nonce, actor or task-description revision must not authorize resending
   an unconfirmed native reply. Store its original authority/message hashes and
   replay confirmed receipts before checking the now-advanced task revision.
+- The owned Codex 0.171.0-alpha.13.2 App Server can emit the original tool result
+  for a user reply when the thread starts with raw events enabled.
+  Confirm only a matching thread, turn, tool call and answer on that connection.
+  Keep only the receipt outside the adapter. The server's resolution event also
+  occurs on cancellation, so a missing tool result leaves the reply unknown.
 
 - An unchanged secret reference is not an unchanged credential. Fence a
   Controller-observed write before awaiting the store; a failed write may have

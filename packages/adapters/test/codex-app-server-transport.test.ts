@@ -2,8 +2,10 @@ import {chmodSync,existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmS
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {afterEach,beforeEach,describe,expect,it,vi} from "vitest";
+import type {MutationFence,NativeBinding} from "@dispatcher/domain";
 import * as adapters from "../src/codex-app-server.js";
 import type {CodexRpcRequest,CodexRpcTransport} from "../src/codex-app-server.js";
+import type {NativeRequestEvent} from "../src/native-requests.js";
 const directories:string[]=[],connections:CodexRpcTransport[]=[];
 let root:string;
 beforeEach(()=>{root=realpathSync(mkdtempSync(join(tmpdir(),"dispatcher-codex-stdio-")));directories.push(root);});
@@ -94,6 +96,86 @@ it("consumes the original callback once and only honors matching resolved notifi
  callback.respond({decision:"decline"});expect(callback.isPending()).toBe(false);expect(()=>callback.respond({decision:"accept"})).toThrowError(expect.objectContaining({code:"NATIVE_REQUEST_CONSUMED"}));
  await vi.waitFor(()=>expect(existsSync(join(root,"reply.json"))).toBe(true));expect(JSON.parse(readFileSync(join(root,"reply.json"),"utf8"))).toEqual({id:"native-1",result:{decision:"decline"}});
  await rpc.request("again",{});const other=callbacks[1]!;await rpc.request("resolved",{requestId:"native-2",threadId:"thread-1"});expect(other.isPending()).toBe(false);expect(()=>other.reject()).toThrowError(expect.objectContaining({code:"NATIVE_REQUEST_CONSUMED"}));
+});
+
+it("acknowledges the original Codex question only after the same turn returns the exact reply", async () => {
+  const { rpc, root, executable } = await protocol(`
+    const send = frame => console.log(JSON.stringify(frame));
+    const result = value => send({id:request.id,result:value});
+    const cwd = process.cwd();
+    const raw = (turnId, itemId, reply) => send({
+      method:"rawResponseItem/completed",
+      params:{threadId:"thread",turnId,item:{type:"function_call_output",call_id:itemId,
+        output:JSON.stringify({answers:{label:{answers:[reply]}}})}}
+    });
+    if (request.method === "initialize") result({codexHome:cwd});
+    else if (request.method === "thread/start") {
+      fs.writeFileSync("raw-enabled",String(request.params.experimentalRawEvents));
+      result({thread:{id:"thread",sessionId:"thread",cliVersion:${JSON.stringify(adapters.codexAppServerProtocolVersion)},
+        cwd,ephemeral:false,status:{type:"idle"},turns:[],source:"appServer"},
+        model:"fixture-model",modelProvider:"openai",cwd,approvalPolicy:"on-request",approvalsReviewer:"user",
+        sandbox:{type:"readOnly"},reasoningEffort:"low"});
+    } else if (request.method === "turn/start") {
+      result({turn:{id:"turn",status:"inProgress",items:[]}});
+      send({id:"question",method:"item/tool/requestUserInput",params:{
+        threadId:"thread",turnId:"turn",itemId:"call",isBlocking:false,
+        questions:[{id:"label",question:"Choose a label",options:[{label:"blue"}]}]
+      }});
+    } else if (request.id === "question") {
+      fs.writeFileSync("reply",JSON.stringify(request.result));
+      send({method:"serverRequest/resolved",params:{threadId:"thread",requestId:"question"}});
+      raw("other-turn","call","blue");
+      raw("turn","other-call","blue");
+      raw("turn","call","red");
+    } else if (request.method === "fixture/flush") result({});
+    else if (request.method === "fixture/accepted") {
+      if (fs.readFileSync("raw-enabled","utf8") === "true") raw("turn","call","blue");
+      result({});
+    }
+  `);
+  const fence: MutationFence = {
+    commandId: "original", runId: "run", sessionId: "session", expectedCurrentRunId: "run",
+    expectedTaskRevision: 1, expectedControlRevision: 1, expectedControlEpoch: 1, generation: 1, leaseId: "lease",
+  };
+  const backend = new adapters.CodexAppServerBackend(localScope({ root, executable }), async () => rpc, {
+    connectionEpoch: 1, fenceFor: () => fence, assert: () => undefined,
+  });
+  const requested = Promise.withResolvers<NativeRequestEvent>();
+  backend.setNativeRequestSink(requested.resolve);
+  let binding: NativeBinding | undefined;
+  const turn = backend.start({
+    executable, codexHome: root, workspacePath: root, prompt: "Ask for a label", model: "fixture-model",
+    reasoningEffort: "low", commandId: "start", beforePrompt: () => undefined,
+    executionRef: { version: 1, id: "execution", kind: "managed-worktree", runnerId: "local",
+      repositoryId: "repo", workspaceId: "workspace", pathRef: "workspace:workspace", branch: "task/run", baseRevision: "sha" },
+    executionSelection: { version: 1, mode: "manual", source: "explicit", profileId: "p", providerId: "codex",
+      runnerId: "local", backendId: "codex-app-server", selectionType: "explicit-model", requestedModel: "fixture-model",
+      nativeParameters: { reasoningEffort: "low" }, contextFingerprint: "process-fixture", configRevision: 1,
+      selectedAt: new Date().toISOString() },
+    onBinding: selected => { binding = selected; }, onNativeEvent: () => undefined,
+  });
+
+  try {
+    await turn.ready!();
+    const { request } = await requested.promise;
+    const commandId = "answer";
+    const reply = {
+      commandId, fence: { ...fence, commandId }, requestId: request.requestId, expectedRevision: request.revision,
+      connectionId: request.connectionId, connectionEpoch: request.connectionEpoch, type: "input" as const,
+      response: { kind: "text" as const, text: "blue" },
+    };
+    const handle = backend.requestHandle(binding!);
+    let settled = false;
+    const receipt = handle.respond(binding!, reply).finally(() => { settled = true; });
+    await rpc.request("fixture/flush", {});
+    expect(JSON.parse(readFileSync(join(root, "reply"), "utf8"))).toEqual({ answers: { label: { answers: ["blue"] } } });
+    expect(settled).toBe(false);
+    await rpc.request("fixture/accepted", {});
+    await expect(receipt).resolves.toMatchObject({ commandId, state: "accepted", nativeRequestId: request.requestId });
+    await expect(handle.respond(binding!, reply)).resolves.toEqual(await receipt);
+  } finally {
+    await backend.disconnectLocal();
+  }
 });
 
 it("rejects an unowned callback instead of granting native permission",async()=>{
