@@ -356,10 +356,11 @@ before fencing, or the backup lacks the original instance identity, prepare
 and review the copy for reconciliation. Recovering a missing original
 directory or its seal requires separate evidence.
 
-Use `restore --review` after preparing the copy. It lists saved runs, pending
-and failed notifications, native bindings and unresolved commands, and
-delivery records by ID. Use those IDs to check their outcomes against the
-original Runner, provider, and connector. The review reads a private copy,
+Use `restore --review` after preparing the copy. It lists saved runs with
+their recorded session IDs and recovery codes, pending and failed
+notifications, native bindings and unresolved commands, and delivery records
+by ID. For an interrupted run, use the recorded provider and its session ID
+to look up the original session. The review reads a private copy,
 keeps startup blocked and reports effects after the backup as unverified.
 It prints no notification bodies or configuration. The command stops with
 `RESTORE_REVIEW_LIMIT` if a category exceeds 1,000 records or a projected

@@ -107,7 +107,16 @@ export function readRestoreReview(path: string) {
           CASE json_type(document_json, '$.generation') WHEN 'integer'
             THEN json_extract(document_json, '$.generation') END AS generation,
           CASE json_type(document_json, '$.state') WHEN 'text'
-            THEN substr(json_extract(document_json, '$.state'), 1, 513) END AS state
+            THEN substr(json_extract(document_json, '$.state'), 1, 513) END AS state,
+          CASE json_type(document_json, '$.sessionId') WHEN 'text'
+            THEN substr(json_extract(document_json, '$.sessionId'), 1, 513) END AS sessionId,
+          CASE json_type(document_json, '$.providerId') WHEN 'text'
+            THEN substr(json_extract(document_json, '$.providerId'), 1, 513) END AS providerId,
+          CASE json_type(document_json, '$.providerSessionId') WHEN 'text'
+            THEN substr(json_extract(document_json, '$.providerSessionId'), 1, 513) END AS providerSessionId,
+          CASE WHEN json_extract(document_json, '$.recoveryReason') IN
+            ('NATIVE_OUTCOME_UNKNOWN', 'VERIFICATION_OUTCOME_UNKNOWN', 'REMOTE_RECONCILE_REQUIRED', 'REMOTE_LEASE_INVALID')
+            THEN json_extract(document_json, '$.recoveryReason') END AS recoveryReason
         FROM entities WHERE kind='run' ORDER BY id
       `),
       outbox: rows(`

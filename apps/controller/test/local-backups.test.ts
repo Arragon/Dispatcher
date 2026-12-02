@@ -643,7 +643,12 @@ describe("restore review", () => {
     const db = new DispatcherDatabase(join(directory, "dispatcher.sqlite"));
     const now = new Date().toISOString();
     try {
-      db.saveEntity("run", "run-1", { taskId: "task-1", generation: 2, state: "ACTIVE" });
+      db.saveEntity("run", "run-1", { taskId: "task-1", generation: 2, state: "ACTIVE",
+        recoveryReason: "private-notification-text" });
+      db.saveEntity("run", "run-2", {
+        taskId: "task-2", generation: 1, state: "RUNNER_UNAVAILABLE", sessionId: "session-2",
+        providerId: "codex", providerSessionId: "original-thread-2", recoveryReason: "NATIVE_OUTCOME_UNKNOWN",
+      });
       db.saveEntity("scm-pr-intent", "pr-intent-1", { state: "PENDING" });
       db.saveEntity("slack-post", "post-1", { connectorId: "slack-local", state: "SENDING",
         privateText: "private-notification-text" });
@@ -672,7 +677,11 @@ describe("restore review", () => {
     expect(result.stdout).not.toContain("private-notification-text");
     expect(JSON.parse(result.stdout)).toMatchObject({
       snapshotSha256: archive.manifest.sha256, activation: "blocked", effectsAfterBackup: "unverified",
-      runs: [{ id: "run-1", taskId: "task-1", generation: 2, state: "ACTIVE" }],
+      runs: [
+        { id: "run-1", taskId: "task-1", generation: 2, state: "ACTIVE" },
+        { id: "run-2", taskId: "task-2", generation: 1, state: "RUNNER_UNAVAILABLE", sessionId: "session-2",
+          providerId: "codex", providerSessionId: "original-thread-2", recoveryReason: "NATIVE_OUTCOME_UNKNOWN" },
+      ],
       outbox: [{ id: "notice-1", connectorInstanceId: "slack-local", status: "PENDING" }],
       slackPosts: [{ id: "post-1", connectorId: "slack-local", state: "SENDING" }],
       runNotifications: [{ id: "pending-feedback", runId: "run-1", status: "PENDING" }],
