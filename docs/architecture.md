@@ -1661,6 +1661,10 @@ must remain current; a replaced adapter, closed runtime or shutdown cannot publi
 a late page. Authorized HUMAN/terminal history remains a read and requires no
 execution mutation authority. Missing or unqualified sources yield bounded
 unknown/unsupported pages without native input, reattachment or a new session.
+An owned, private OpenCode host qualifies history after reading its original
+accepted message and a matching durable terminal from the managed session.
+That qualification is scoped to the one live binding and expires on disconnect.
+It grants no native write or writer-release capability.
 
 The preserved native reader requests50 entries by default, caps pages at100,
 retains actual native cursors/order and distinguishes deleted/unreachable,

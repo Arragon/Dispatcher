@@ -5,7 +5,7 @@ import {OpenCodeV2InteractionPort,type OpenCodeV2Request} from "../src/opencode-
 const workspace=realpathSync(process.cwd()),model={providerID:"provider",id:"model"},at=Date.now();
 const user=(id="msg_receipt",text="literal prompt")=>({id,type:"user",text,time:{created:at}});
 const idle=(outcome="succeeded",id="msg_terminal")=>({id,type:"idle",outcome,time:{created:at}});
-function fixture(){
+function fixture(host?:"owned"|"external"|"shared"){
  let pages:unknown[][]=[[]],active:Record<string,unknown>={},inbox:unknown[]=[],directory=workspace,updated=at;
  const request=vi.fn(async(input:OpenCodeV2Request):Promise<unknown>=>{
   if(input.path==="/api/info")return {version:"2.0.22",pid:123,urls:[],paths:{tmp:"/tmp"}};
@@ -18,10 +18,31 @@ function fixture(){
   if(input.path.endsWith("/message")){const i=Number(input.query?.cursor??0);return {data:pages[i]??[],cursor:{previous:i?String(i-1):null,next:i+1<pages.length?String(i+1):null}};}
   throw new Error("private native diagnostic");
  });
- const port=new OpenCodeV2InteractionPort({profileId:"p",runnerId:"local",nativeStoreRef:"store",workspacePath:workspace,scopeFingerprint:"scope",backendId:"opencode-server-v2"},{request});
+ const port=new OpenCodeV2InteractionPort({profileId:"p",runnerId:"local",nativeStoreRef:"store",workspacePath:workspace,scopeFingerprint:"scope",backendId:"opencode-server-v2",
+  ...(host?{server:{pid:123,tmpDirectory:"/tmp",ownership:host==="external"?"external":"owned",shared:host==="shared"}}:{})},{request});
  const start={commandId:"command",executionRefId:"execution",prompt:"literal prompt",model,permissions:[],onBinding:async()=>{}};
  return {port,request,start,setPages:(value:unknown[][])=>{pages=value},setActive:(value:typeof active)=>{active=value},setInbox:(value:unknown[])=>{inbox=value},move:()=>{directory="/different"},changeWatermark:()=>{updated++;}};
 }
+it.each(["owned","external","shared"] as const)("qualifies only the live private session for history after a proven terminal read (%s)",async host=>{
+ const f=fixture(host);
+ const executionRef={version:1,kind:"managed-worktree",id:"execution",runnerId:"local",repositoryId:"repo",workspaceId:"run",pathRef:"workspace:run",branch:"work",baseRevision:"sha"} as const;
+ const {binding}=await f.port.create({...f.start,executionRef});
+ f.setPages([[user()]]);
+ expect((await f.port.readTurn(binding,"command")).state).toBe("pending");
+ expect(f.port.capabilities().historyRead.support).toBe("unknown");
+ f.setPages([[user(),{id:"msg_reply",type:"assistant",content:[{type:"text",text:"same-session response"}],time:{created:at,completed:at}},idle()]]);
+ expect((await f.port.readTurn(binding,"command")).state).toBe("succeeded");
+ const capabilities=f.port.capabilities();
+ if(host==="owned"){
+  expect(capabilities.historyRead).toMatchObject({support:"supported",level:"runtime-verified",scopeFingerprint:"scope",evidenceRef:expect.any(String),verifiedAt:expect.any(String)});
+  expect((await f.port.history(binding,{limit:10})).entries).toContainEqual(expect.objectContaining({kind:"assistant",text:"same-session response"}));
+ }else expect(capabilities.historyRead.support).toBe("unknown");
+ for (const capability of [capabilities.interruptTurn, capabilities.sameSessionContinue, capabilities.releaseControl, capabilities.reclaimControl, capabilities.restartReattach]) {
+  expect(capability.support).toBe("unknown");
+ }
+ f.port.markDisconnected();
+ expect(f.port.capabilities().historyRead.support).toBe("unknown");
+});
 it("keeps accepted input and native idle observations pending without the exact history terminal",async()=>{
  const f=fixture(),created=await f.port.create(f.start);expect(created.receipt.state).toBe("accepted");expect(await f.port.readTurn(created.binding,"command")).toMatchObject({state:"pending",nativeMessageId:"msg_receipt"});f.setPages([[user()]]);expect((await f.port.readTurn(created.binding,"command")).state).toBe("pending");
 });

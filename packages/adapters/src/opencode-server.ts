@@ -104,6 +104,7 @@ export class OpenCodeV2InteractionPort implements NativeInteractionPort {
   private readonly acceptedTurns=new Map<string,{binding:NativeBinding;nativeMessageId:string;prompt:string}>();
   private readonly read:OpenCodeV2Transport["request"];
   private serverIdentity?:string;
+  private verifiedTurnHistory?:CapabilityEvidence;
   private disconnected=false;
   private readonly observerEpoch=randomUUID();
   private observationSequence=0;
@@ -125,7 +126,9 @@ export class OpenCodeV2InteractionPort implements NativeInteractionPort {
     const unknown:CapabilityEvidence={version:1,support:"unknown",level:"documented",scopeFingerprint:this.configuration.scopeFingerprint,reasonCode:failure??"OPENCODE_RUNTIME_UNQUALIFIED"};
     const qualified=(name:"durableIdentity"|"historyRead"|"sameSessionContinue"|"observeExternalChanges"|"interruptTurn")=>{
       if(failure)return {...unknown};
-      const supplied=this.configuration.evidence?.[name];return supplied&&assessInteractionCapability(supplied,this.configuration.scopeFingerprint,"runtime-verified").supported?structuredClone(supplied):{...unknown};
+      const supplied=this.configuration.evidence?.[name];
+      if(name==="historyRead"&&!supplied&&!this.disconnected&&this.bindings.size===1&&this.verifiedTurnHistory)return structuredClone(this.verifiedTurnHistory);
+      return supplied&&assessInteractionCapability(supplied,this.configuration.scopeFingerprint,"runtime-verified").supported?structuredClone(supplied):{...unknown};
     };
     return {version:1,durableIdentity:qualified("durableIdentity"),historyRead:qualified("historyRead"),sameSessionContinue:qualified("sameSessionContinue"),observeExternalChanges:qualified("observeExternalChanges"),liveSteer:{...unknown},interruptTurn:this.configuration.server&&this.interruptWithoutResume.support==="supported"?qualified("interruptTurn"):{...unknown},nativeApproval:{...unknown},releaseControl:{...unknown},reclaimControl:{...unknown},restartReattach:{...unknown},surfaces:{}};
   }
@@ -374,6 +377,13 @@ export class OpenCodeV2InteractionPort implements NativeInteractionPort {
     if(this.disconnected)throw new OpenCodeV2Error("OPENCODE_RECONCILIATION_REQUIRED");
     if(!isDeepStrictEqual(current.model,policy.model)||!isDeepStrictEqual(current.permissions??[],policy.permissions))throw new OpenCodeV2Error("OPENCODE_NATIVE_POLICY_DRIFT");
     if(!isDeepStrictEqual(current.time,initialTime)||!found||!terminal||unsettled||active[selected.nativeSessionId]||inbox.data.length||approvals.data.length)return pending;
+    const server=this.configuration.server;
+    if(server?.ownership==="owned"&&!server.shared&&this.serverIdentity&&this.executionContexts.has(selected.nativeSessionId)){
+      this.verifiedTurnHistory={
+        version:1,support:"supported",level:"runtime-verified",scopeFingerprint:this.configuration.scopeFingerprint,
+        evidenceRef:fingerprint([this.serverIdentity,selected.nativeSessionId,accepted.nativeMessageId,terminal.id]),verifiedAt:new Date().toISOString(),
+      };
+    }
     return {...pending,state:terminal.outcome,nativeTerminalMessageId:terminal.id,...(summary?{summary}:{})};
   }
 
