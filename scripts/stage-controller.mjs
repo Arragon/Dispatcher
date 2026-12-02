@@ -35,6 +35,15 @@ export function copyStageWorkspace(source,workspace,tracked){
  for(const directory of packages){const dist=join(source,directory,'dist');if(existsSync(dist)){const output=join(workspace,directory,'dist');mkdirSync(output,{recursive:true,mode:0o700});copyDist(dist,output);}}
 }
 async function run(file,args,cwd){return execute(file,args,{cwd,maxBuffer:8*1024*1024,env:process.env});}
+async function buildDirectoryPicker(workspace,runtime) {
+ if(process.platform!=="darwin")return;
+ const source=join(workspace,"apps/controller/src/native");
+ const contents=join(runtime,"dist/DirectoryPicker.app/Contents");
+ const macos=join(contents,"MacOS");
+ mkdirSync(macos,{recursive:true,mode:0o700});
+ copyFileSync(join(source,"directory-picker.plist"),join(contents,"Info.plist"));
+ await run("/usr/bin/swiftc",[join(source,"directory-picker.swift"),"-o",join(macos,"DispatcherDirectoryPicker")],workspace);
+}
 async function smoke(runtime){
  const code=String.raw`
  import {mkdtempSync,rmSync} from 'node:fs'; import {tmpdir} from 'node:os'; import {join} from 'node:path'; import {pathToFileURL} from 'node:url'; import {createRequire} from 'node:module';
@@ -84,6 +93,7 @@ async function main(){
   copyStageWorkspace(source,workspace,tracked);const lockSha256=sha256(join(workspace,'pnpm-lock.yaml'));
   console.log(JSON.stringify({phase:'isolated-deploy',sourceSha}));
   await run('pnpm',['--dir',workspace,'--filter','@dispatcher/controller','deploy','--prod','--offline','--config.inject-workspace-packages=true','--config.package-import-method=copy',runtime],workspace);
+  await buildDirectoryPicker(workspace,runtime);
   if(dependencyStateHash!==undefined&&sha256(dependencyState)!==dependencyStateHash)throw Error('RELEASE_SOURCE_DEPENDENCY_STATE_CHANGED');
   const {detachReleaseHardlinks,inspectReleaseRuntime,createControllerReleaseManifest,verifyControllerRelease}=await helper();
   detachReleaseHardlinks(runtime);inspectReleaseRuntime(runtime);

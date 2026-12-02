@@ -2,10 +2,12 @@ import { childExecutionEnvironment } from "@dispatcher/shared";
 import {OwnedProcessGroup} from "@dispatcher/adapters";
 import {execFile,spawn,type ChildProcess} from "node:child_process";
 import {randomUUID} from "node:crypto";
+import {existsSync} from "node:fs";
 import {isAbsolute} from "node:path";
 import {realpath,stat} from "node:fs/promises";
 import {promisify} from "node:util";
 import {StringDecoder} from "node:string_decoder";
+import {fileURLToPath} from "node:url";
 import {ConfigPlanError} from "@dispatcher/config";
 import type {DirectorySelection} from "@dispatcher/domain";
 const execute=promisify(execFile);
@@ -20,10 +22,27 @@ export const nativeDirectoryPicker:DirectoryPicker=async signal=>{
   const physical=await realpath(path);if(!(await stat(physical)).isDirectory())throw new Error("Directory required");return physical;
 };
 
-/** Only the fixed OS dialog is used in production; factory injection is for owned-process tests. */
-export async function readNativeDirectoryDialog(signal:AbortSignal,options:{spawn?:()=>ChildProcess}={}):Promise<string|undefined> {
+const cocoaExecutable = fileURLToPath(new URL("./DirectoryPicker.app/Contents/MacOS/DispatcherDirectoryPicker", import.meta.url));
+
+function cocoaSelection(stdout: string): string | undefined {
+  let response: unknown;
+  try { response = JSON.parse(stdout); } catch { throw Error("NATIVE_PICKER_UNAVAILABLE"); }
+  if (response && typeof response === "object" && "state" in response) {
+    if (response.state === "cancelled") return undefined;
+    if (response.state === "selected" && "path" in response && typeof response.path === "string") return response.path;
+  }
+  throw Error("NATIVE_PICKER_UNAVAILABLE");
+}
+
+/** Only fixed OS programs are used in production; factory injection is for owned-process tests. */
+export async function readNativeDirectoryDialog(signal:AbortSignal,options:{spawn?:()=>ChildProcess;format?:"cocoa"}={}):Promise<string|undefined> {
  if(signal.aborted)throw Error("NATIVE_PICKER_CANCELLED");
- const child=options.spawn?options.spawn():spawn("/usr/bin/osascript",["-e",'POSIX path of (choose folder with prompt "选择需要登记的 Git 仓库目录")'],{detached:process.platform!=="win32",stdio:["ignore","pipe","pipe"],env:childExecutionEnvironment(process.env)});
+ const cocoa = options.spawn ? options.format === "cocoa" : process.platform === "darwin" && existsSync(cocoaExecutable);
+ const executable = cocoa ? cocoaExecutable : "/usr/bin/osascript";
+ const args = cocoa ? [] : ["-e", 'POSIX path of (choose folder with prompt "选择需要登记的 Git 仓库目录")'];
+ const child = options.spawn ? options.spawn() : spawn(executable, args, {
+  detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], env: childExecutionEnvironment(process.env),
+ });
  const group=new OwnedProcessGroup(child),outDecoder=new StringDecoder("utf8"),errDecoder=new StringDecoder("utf8");let bytes=0,stdout="",stderr="",failed=false,cancelled=false,cleanup:Promise<void>|undefined;
  let onClose!:(code:number|null)=>void,onAbortWork!:()=>void;
  const closed=new Promise<number|null>(r=>{onClose=r;}),aborted=new Promise<void>(r=>{onAbortWork=r;});
@@ -41,8 +60,8 @@ export async function readNativeDirectoryDialog(signal:AbortSignal,options:{spaw
   catch{throw Error("NATIVE_PICKER_CLEANUP_UNKNOWN");}
   if(cancelled)throw Error("NATIVE_PICKER_CANCELLED");
   if(failed)throw Error("NATIVE_PICKER_UNAVAILABLE");
-  if(outcome.code!==0){if(stderr.includes("(-128)"))return;throw Error("NATIVE_PICKER_UNAVAILABLE");}
-  return stdout.trimEnd();
+ if(outcome.code!==0){if(!cocoa&&stderr.includes("(-128)"))return;throw Error("NATIVE_PICKER_UNAVAILABLE");}
+ return cocoa ? cocoaSelection(stdout) : stdout.trimEnd();
  }finally{clearTimeout(timer);if(closeTimer)clearTimeout(closeTimer);signal.removeEventListener("abort",onAbort);}
 }
 

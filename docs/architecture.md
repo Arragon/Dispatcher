@@ -1710,9 +1710,11 @@ repository context is shown independently from account/model readiness.
 Directory selections are authenticated administrator operations restricted to a
 loopback peer and the running embedded Runner identity. Existing same-origin,
 CSRF and rate-limit checks remain in force. Request schemas allow only purpose
-and registered Runner/repository identifiers. The macOS bridge invokes a fixed
-OS choose-folder program after checking console-session ownership; no request
-can supply scripts, argv, dialog prompts or starting paths. Other platforms,
+and registered Runner/repository identifiers. The macOS bridge checks console
+ownership before launching a fixed native program. Staged releases bundle an
+AppKit folder picker that activates its own dialog. Development checkouts use
+the system AppleScript chooser. The browser supplies neither a program nor
+dialog settings. Other platforms,
 SSH/headless sessions and remote Runner requests return explicit unavailability.
 
 Only one dialog is owned at a time. Cancellation retains the active slot until

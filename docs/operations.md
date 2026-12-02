@@ -151,7 +151,9 @@ pnpm stage:controller verify /absolute/persistent/releases/unique-candidate
 The tool builds, copies tracked source and compiled output into a private
 workspace, then uses the existing pnpm offline deployment with injected workspace
 dependencies. Source data, registry credential files and node_modules caches are
-excluded. It detaches hardlinks and checks a moved runtime through HTML/assets,
+excluded. macOS staging uses Apple's Swift compiler to bundle the native folder
+picker. The staged service runs the bundled picker directly. It detaches
+hardlinks and checks a moved runtime through HTML/assets,
 an authenticated API and a real PTY fixture, then writes release.json with source
 SHA, exact Node/platform, schema/writer metadata and content hashes. This is an
 isolated package smoke; no real provider, browser, service or recovery Gate is

@@ -19,3 +19,12 @@ it("retains UTF-8 paths when native output splits a multibyte character",async()
  const program="const b=Buffer.from('/tmp/中文 空格/\\n');process.stdout.write(b.subarray(0,6));setTimeout(()=>process.stdout.end(b.subarray(6)),30)";
  await expect(readNativeDirectoryDialog(new AbortController().signal,{spawn:()=>spawn(process.execPath,["-e",program],{detached:process.platform!=="win32",stdio:["ignore","pipe","pipe"]})})).resolves.toBe('/tmp/中文 空格/');
 });
+it("reads the Cocoa response without trimming selected folder bytes", async () => {
+ const run = (payload: unknown) => () => spawn(process.execPath, ["-e", "process.stdout.write(process.argv[1])", JSON.stringify(payload)], {
+  detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
+ });
+ const signal = new AbortController().signal;
+ await expect(readNativeDirectoryDialog(signal,{spawn:run({state:"selected",path:"/tmp/中文 "}),format:"cocoa"})).resolves.toBe("/tmp/中文 ");
+ await expect(readNativeDirectoryDialog(signal,{spawn:run({state:"cancelled"}),format:"cocoa"})).resolves.toBeUndefined();
+ await expect(readNativeDirectoryDialog(signal,{spawn:run({state:"selected"}),format:"cocoa"})).rejects.toThrow("NATIVE_PICKER_UNAVAILABLE");
+});
