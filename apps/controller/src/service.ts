@@ -866,7 +866,9 @@ export class ControllerService {
         });
         continue;
       }
-      if(!["STARTING","ACTIVE","FAILED"].includes(run.state)||!isGuardedControllerStart(this.database,run))continue;
+      const detachedCodex = run.state === "RUNNER_UNAVAILABLE" && run.recoveryReason === "NATIVE_OUTCOME_UNKNOWN"
+        && run.providerId === "codex" && run.executionSelection?.backendId === "codex-exec-json" && !run.providerSessionId;
+      if ((!detachedCodex && !["STARTING","ACTIVE","FAILED"].includes(run.state)) || !isGuardedControllerStart(this.database,run)) continue;
       this.database.transaction(()=>{
         const current=this.database.getEntity<JsonValue>("run",run.id) as unknown as Run,command=this.nativeInteractions.startForRun(run.id),task=this.database.getCanonicalTask<JsonValue>(run.taskId);
         if(!command||!task||!isGuardedControllerStart(this.database,current))return;
@@ -892,6 +894,8 @@ export class ControllerService {
             this.database.saveEntity("run", current.id, json(current));
           }
         }
+        // Publication recovery may already have fenced the Run before this metadata is restored.
+        if (detachedCodex) return;
         this.markRemoteUnavailable(current.id,"Local startup or process ownership is unconfirmed after Controller restart; inspect the original execution","NATIVE_OUTCOME_UNKNOWN",current);
         const unavailable=this.database.getEntity<JsonValue>("run",current.id) as unknown as Run;this.saveStartupReceipts(unavailable);
       });

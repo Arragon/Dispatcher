@@ -506,10 +506,25 @@ describe("task publication receipts", () => {
     const f=await setup();f.control.authenticated=false;const p=(await f.preview({...f.draft,startMode:"dispatch",execution:{profileId:"codex-local",selectionMode:"manual",selectionType:"native-default"}})).json();
     expect(p.canCommit).toBe(false);expect(p.checks).toContainEqual(expect.objectContaining({code:"NATIVE_AUTH_REQUIRED"}));expect(f.starts).toHaveLength(0);
   });
-  it("marks detached active native execution unknown after restart instead of presenting it as live",async()=>{
-    const f=await setup();const p=(await f.preview({...f.draft,startMode:"dispatch",execution:{profileId:"codex-local",selectionMode:"manual",selectionType:"native-default"}})).json();const a=(await f.commit(p)).json();
-    await f.service.stop();const restored=await f.make();expect((await f.commit(p,"key-1",restored)).json().state).toBe("OUTCOME_UNKNOWN");expect(restored.database.getEntity("run",a.runId)).toMatchObject({state:"RUNNER_UNAVAILABLE",recoveryReason:"NATIVE_OUTCOME_UNKNOWN",resumePolicy:"manual"});expect(f.starts).toHaveLength(1);
-    await restored.runBackgroundCycle();expect(f.starts).toHaveLength(1);
+  it("restores the original Codex identity for a detached publication without resuming it", async () => {
+    const f = await setup();
+    const preview = (await f.preview({...f.draft,startMode:"dispatch",execution:{profileId:"codex-local",selectionMode:"manual",selectionType:"native-default"}})).json();
+    const publication = (await f.commit(preview)).json();
+    const run = f.service.database.getEntity<JsonValue>("run",publication.runId) as unknown as Run;
+    const session = f.service.database.getEntity<JsonValue>("adapter-session",run.sessionId) as Record<string,JsonValue>;
+    const providerSessionId = "718e5563-07e4-4cc1-992d-d67ab87fdd07";
+    expect(session.modelInvocationId).toEqual(expect.any(String));
+    f.service.database.saveEntity("adapter-session",run.sessionId,{...session,providerSessionId});
+    await f.service.stop();
+    const restored = await f.make();
+    expect((await f.commit(preview,"key-1",restored)).json().state).toBe("OUTCOME_UNKNOWN");
+    const detail = (await restored.app.inject({headers:OWNER,url:"/api/runs/"+run.id})).json();
+    expect(detail.run).toMatchObject({
+      providerSessionId,state:"RUNNER_UNAVAILABLE",recoveryReason:"NATIVE_OUTCOME_UNKNOWN",resumePolicy:"manual",
+    });
+    expect(f.starts).toHaveLength(1);
+    await restored.runBackgroundCycle();
+    expect(f.starts).toHaveLength(1);
   });
   it("checks scope symlinks in the selected baseline worktree before native startup",async()=>{
     const f=await setup();execFileSync("git",["-C",f.root,"checkout","-b","other-baseline"]);symlinkSync(tmpdir(),join(f.root,"src"));execFileSync("git",["-C",f.root,"add","src"]);execFileSync("git",["-C",f.root,"commit","-m","symlink baseline"]);execFileSync("git",["-C",f.root,"checkout","main"]);
