@@ -9,3 +9,4 @@ export * from "./scm.js";
 export * from "./github.js";
 export * from "./delivery.js";
 export * from "./messaging.js";
+export * from "./slack-post-journal.js";

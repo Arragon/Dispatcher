@@ -41,6 +41,61 @@ function strings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
 }
 
+function linearCommentMarker(idempotencyKey: string): string {
+  return `<!-- dispatcher:${idempotencyKey} -->`;
+}
+
+function linearCommentBody(body: string, idempotencyKey: string): string {
+  return `${body}\n\n${linearCommentMarker(idempotencyKey)}`;
+}
+
+/** Observes existing evidence on one issue without replaying an Outbox operation. */
+export async function observeLinearComment(input: {
+  issueId: string;
+  body: string;
+  idempotencyKey: string;
+  readToken: () => Promise<string>;
+  fetch?: IntegrationFetch;
+}): Promise<{ state: "matched"; commentId: string } | { state: "unconfirmed" }> {
+  const { issueId, idempotencyKey, body, readToken, fetch: fetchRequest = fetch } = input;
+  if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(issueId) ||
+      !idempotencyKey || idempotencyKey.length > 512 || /[<>]/.test(idempotencyKey) ||
+      Array.from(idempotencyKey).some(character => character.codePointAt(0)! < 32)) {
+    throw new ConnectorError("PERMANENT", "Invalid Linear recovery comment identity", { retryable: false, operation: "read" });
+  }
+  const marker = linearCommentMarker(idempotencyKey), expected = linearCommentBody(body, idempotencyKey);
+  const token = await readToken(), signal = AbortSignal.timeout(10_000);
+  const cursors = new Set<string>(), ids = new Set<string>();
+  let after: string | null = null;
+  let match: { id: string; intact: boolean } | undefined;
+  for (let page = 0; page < 20; page++) {
+    const data = await sendLinearGraphql(fetchRequest, "https://api.linear.app/graphql", token,
+      `query RestoreComment($id: String!, $after: String) {
+        issue(id: $id) { id comments(first: 50, after: $after) {
+          nodes { id body } pageInfo { hasNextPage endCursor }
+        } }
+      }`, { id: issueId, after }, undefined, signal);
+    const issue = object(data.issue), comments = object(issue.comments), info = object(comments.pageInfo);
+    if (issue.id !== issueId || !Array.isArray(comments.nodes) || comments.nodes.length > 50 ||
+        typeof info.hasNextPage !== "boolean") return { state: "unconfirmed" };
+    for (const raw of comments.nodes) {
+      const comment = object(raw);
+      if (typeof comment.id !== "string" || !comment.id || comment.id.length > 128 || ids.has(comment.id) ||
+          typeof comment.body !== "string") return { state: "unconfirmed" };
+      ids.add(comment.id);
+      if (!comment.body.includes(marker)) continue;
+      if (match) return { state: "unconfirmed" };
+      match = { id: comment.id, intact: comment.body === expected };
+    }
+    if (!info.hasNextPage) return match?.intact ? { state: "matched", commentId: match.id } : { state: "unconfirmed" };
+    if (typeof info.endCursor !== "string" || !info.endCursor || info.endCursor.length > 1024 ||
+        cursors.has(info.endCursor)) return { state: "unconfirmed" };
+    after = info.endCursor;
+    cursors.add(after);
+  }
+  return { state: "unconfirmed" };
+}
+
 export class LinearTaskConnector implements TaskPlatformAdapter {
   readonly definition: ConnectorDefinition = linearTaskDefinition;
   readonly instance: ConnectorInstance;
@@ -95,7 +150,7 @@ export class LinearTaskConnector implements TaskPlatformAdapter {
   async getTask(externalId: string): Promise<TaskDraft> {
     const data = await this.graphql(`query Task($id: String!) {
       issue(id: $id) { id identifier title description priority updatedAt state { name type } assignee { id name }
-        labels { nodes { name } } projectMilestone { id name } project { id name } }
+        labels { nodes { name } } projectMilestone { id name } project { id name url } }
     }`, { id: externalId });
     return linearIssueToDraft(object(data.issue), this.options.repository);
   }
@@ -104,7 +159,7 @@ export class LinearTaskConnector implements TaskPlatformAdapter {
     const data = await this.graphql(`query Changes($after: String) {
       issues(first: 50, after: $after, orderBy: updatedAt) { pageInfo { endCursor hasNextPage } nodes {
         id identifier title description priority updatedAt state { name type } assignee { id name }
-        labels { nodes { name } } projectMilestone { id name } project { id name } }
+        labels { nodes { name } } projectMilestone { id name } project { id name url } }
       }
     }`, { after: cursor ?? null });
     const issues = object(data.issues);
@@ -134,7 +189,7 @@ export class LinearTaskConnector implements TaskPlatformAdapter {
 
   async addComment(externalId: string, body: string, idempotencyKey: string): Promise<void> {
     await this.graphql(`mutation Comment($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`, {
-      input: { issueId: externalId, body: `${body}\n\n<!-- dispatcher:${idempotencyKey} -->` },
+      input: { issueId: externalId, body: linearCommentBody(body, idempotencyKey) },
     }, idempotencyKey);
   }
 
@@ -171,31 +226,46 @@ export class LinearTaskConnector implements TaskPlatformAdapter {
 
   private async graphql(query: string, variables: Record<string, unknown> = {}, idempotencyKey?: string): Promise<Record<string, unknown>> {
     const token = await this.options.resolveSecret(this.options.credentialRef);
-    let response: Response;
-    try {
-      response = await this.fetch(this.endpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: token,
-          ...(idempotencyKey ? { "x-idempotency-key": idempotencyKey } : {}),
-        },
-        body: JSON.stringify({ query, variables }),
-      });
-    } catch (error) {
-      throw new ConnectorError("TEMPORARY", error instanceof Error ? error.message : "Linear request failed", { retryable: true, operation: "read" });
-    }
-    if (response.status === 401 || response.status === 403) throw new ConnectorError("AUTH", "Linear authentication failed", { retryable: false, operation: "auth" });
-    if (response.status === 429) {
-      const delay = retryAfter(response);
-      throw new ConnectorError("RATE_LIMITED", "Linear rate limit reached", { retryable: true, ...(delay === undefined ? {} : { retryAfterMs: delay }), operation: "read" });
-    }
-    if (response.status >= 500) throw new ConnectorError("TEMPORARY", `Linear returned ${response.status}`, { retryable: true, operation: "read" });
-    if (!response.ok) throw new ConnectorError("PERMANENT", `Linear returned ${response.status}`, { retryable: false, operation: "read" });
-    const body = object(await response.json());
-    if (Array.isArray(body.errors) && body.errors.length) throw new ConnectorError("PERMANENT", "Linear GraphQL operation failed", { retryable: false });
-    return object(body.data);
+    return sendLinearGraphql(this.fetch, this.endpoint, token, query, variables, idempotencyKey);
   }
+}
+
+
+async function sendLinearGraphql(
+  fetchRequest: IntegrationFetch, endpoint: string, token: string, query: string,
+  variables: Record<string, unknown>, idempotencyKey?: string, signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
+  let response: Response;
+  try {
+    response = await fetchRequest(endpoint, {
+      method: "POST",
+      ...(signal ? { signal, redirect: "error" } : {}),
+      headers: {
+        "content-type": "application/json",
+        authorization: token,
+        ...(idempotencyKey ? { "x-idempotency-key": idempotencyKey } : {}),
+      },
+      body: JSON.stringify({ query, variables }),
+    });
+  } catch (error) {
+    throw new ConnectorError("TEMPORARY", !signal && error instanceof Error ? error.message : "Linear request failed", { retryable: true, operation: "read" });
+  }
+  if (response.status === 401 || response.status === 403) throw new ConnectorError("AUTH", "Linear authentication failed", { retryable: false, operation: "auth" });
+  if (response.status === 429) {
+    const delay = retryAfter(response);
+    throw new ConnectorError("RATE_LIMITED", "Linear rate limit reached", { retryable: true, ...(delay === undefined ? {} : { retryAfterMs: delay }), operation: "read" });
+  }
+  if (response.status >= 500) throw new ConnectorError("TEMPORARY", `Linear returned ${response.status}`, { retryable: true, operation: "read" });
+  if (!response.ok) throw new ConnectorError("PERMANENT", `Linear returned ${response.status}`, { retryable: false, operation: "read" });
+  let body: Record<string, unknown>;
+  try {
+    body = object(await response.json());
+  } catch (error) {
+    if (signal) throw Error("Linear recovery returned invalid JSON", { cause: error });
+    throw error;
+  }
+  if (Array.isArray(body.errors) && body.errors.length) throw new ConnectorError("PERMANENT", "Linear GraphQL operation failed", { retryable: false });
+  return object(body.data);
 }
 
 function retryAfter(response: Response): number | undefined {
@@ -265,6 +335,8 @@ function linearIssueToDraft(issue: Record<string, unknown>, repository?: string)
       linear: {
         ...(typeof issue.identifier === "string" ? { identifier: issue.identifier } : {}),
         ...(typeof project.id === "string" ? { projectId: project.id } : {}),
+        ...(typeof project.name === "string" ? { projectName: project.name } : {}),
+        ...(typeof project.url === "string" ? { projectUrl: project.url } : {}),
         ...(typeof milestone.id === "string" ? { milestoneId: milestone.id } : {}),
       },
     },
