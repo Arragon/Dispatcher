@@ -37,7 +37,7 @@ import {RunInputReceipts,InputReceiptError,type RunInputIdentity,type RunInputAu
 import {UsageObservations,UsageObservationError,type UsageContext} from "./usage-observations.js";
 import {AccountQuotas} from "@dispatcher/runner";
 import {buildDiagnostics,diagnosticChecks} from "./diagnostics.js";
-import type { ProfileConsoleView,NativeSessionConsoleView,RepositoryConsoleContext,RepositoryRefs,DeliveryEvidence,LocalVerificationRequest,LocalAcceptanceRequest } from "@dispatcher/domain";
+import type { ProfileConsoleView,NativeSessionConsoleView,RepositoryConsoleContext,RepositoryRefs,DeliveryEvidence,LocalVerificationRequest,LocalAcceptanceRequest,NativeBindingEvent,TurnObservation } from "@dispatcher/domain";
 import { applyConfigEdits, consoleConfig,exportConsoleConfig, consoleConfigPlan } from "./config-edits.js";
 import {qualifyRoutingPolicy,type PolicyConfigEvidence} from "./policy-config.js";
 import {TaskClassifier} from "./task-classifier.js";
@@ -97,6 +97,7 @@ import {
   probeLocalService,
   probeGenericCli,
   type AgentAdapter,
+  type BoundNativeTurnUsage,
   type AdapterSession,
   type SessionStore,
   type CodexBackend,
@@ -1642,10 +1643,19 @@ export class ControllerService {
           const port=event.binding.profileId===profile.id?this.nativePort(event.binding):undefined;if(!port)throw new InteractionGuardError("SESSION_OWNER_MISMATCH");
           this.nativeInteractions.registerNativeRequest(event.fence,event.request,{binding:event.binding,scopeFingerprint:event.scopeFingerprint,port});
         });
-        adapter.setNativeEventSink?.(event=>{
+        adapter.setNativeEventSink?.((event,usage)=>{
           if(this.stopping)throw new AdapterContractError("NATIVE_OBSERVER_CLOSED","Controller observation is closed");
-          const result=this.nativeInteractions.applyNativeBindingEvent(event);
+          const apply=()=>{
+            const result=this.nativeInteractions.applyNativeBindingEvent(event);
+            const usageSaved=result.applied&&usage&&this.recordBoundNativeTurnUsage(event,adapter,usage);
+            return {...result,usageSaved};
+          };
+          const result=usage?this.database.transaction(apply):apply();
           if(!result.applied&&result.code!=="DUPLICATE_NATIVE_EVENT")throw new AdapterContractError(result.code??"NATIVE_EVENT_REJECTED","Native observation requires reconciliation");
+          if(result.usageSaved){
+            try{this.fleetEvents.publish("usage.changed",event.runId,{profileId:event.profileId,runId:event.runId});}
+            catch(error){this.app.log.warn({error:redactValue(error),runId:event.runId},"Native usage update could not be published");}
+          }
         },context=>{const current=this.nativeInteractions.registerNativeObserver(context);return ()=>{
           const session=store.load(context.sessionId);
           return !this.stopping&&this.agentAdapters.get(profile.id)===adapter&&Boolean(session&&this.sessionContextState(session)==="current")&&current();
@@ -1923,13 +1933,13 @@ export class ControllerService {
     return this.fleet.rebuild({ projects, tasks, runs, connectors, profiles }, now);
   }
 
-  private saveUsageObservations(input:unknown,context:UsageContext):boolean{
+  private saveUsageObservations(input:unknown,context:UsageContext,notify=true):boolean{
     const identity=context.standalone?`session:${context.sessionId}`:context.runId;
     const reference={profileId:context.profileId,...(context.standalone?{sessionId:context.sessionId}:{runId:context.runId})};
     try{
       const inserted=this.usageObservations.record(input,context);
       if(Array.isArray(input)&&input.length&&this.database.getEntity("usage-error",identity))this.database.saveEntity("usage-error",identity,{...reference,status:"resolved",observedAt:this.now().toISOString()});
-      if(inserted)this.fleetEvents.publish("usage.changed",identity,reference);
+      if(inserted&&notify)this.fleetEvents.publish("usage.changed",identity,reference);
       return (this.database.getEntity("usage-error",identity) as {status?:string}|undefined)?.status!=="unknown";
     }catch(error){this.database.saveEntity("usage-error",identity,{...reference,status:"unknown",reasonCode:error instanceof UsageObservationError?error.code:"USAGE_UNAVAILABLE",observedAt:this.now().toISOString()});this.app.log.warn({error:redactValue(error),...reference},"Native usage observation rejected");return false;}
   }
@@ -1984,6 +1994,30 @@ export class ControllerService {
     }catch{return;}
   }
 
+  private recordBoundNativeTurnUsage(event:NativeBindingEvent,adapter:AgentAdapter,usage:BoundNativeTurnUsage):boolean {
+    const {runId,sessionId,turn}=event;
+    const retained=this.database.getEntity<JsonValue>("native-turn-observation",`${sessionId}:${turn.invocationId}`) as unknown as TurnObservation|undefined;
+    if(turn.state!=="completed"||!turn.nativeTurnId||retained?.state!=="completed"||retained.nativeTurnId!==turn.nativeTurnId||retained.observedAt!==turn.observedAt)return false;
+    const run=this.database.getEntity<JsonValue>("run",runId) as unknown as Run|undefined;
+    const source=run&&this.runUsageSource(run,adapter);
+    if(!run||!source?.context.attempt||!source.context.turnId||!source.context.nativeSessionId)return false;
+    try {
+      // Settle telemetry in a savepoint so a usage write error cannot undo the native turn fact.
+      return this.database.transaction(()=>{
+        if(!this.recordProfileUsage(source.context,usage,false))return false;
+        const at=this.now().toISOString(),scopeKey=source.scopeKey;
+        this.database.saveEntity("usage-read-state",runId,{
+          version:1,runId,profileId:run.profileId,sessionId:run.sessionId,scopeKey,state:"complete",readAttempts:1,
+          requestedAt:at,completedAt:at,lastSuccessAt:at,lastSuccessfulScopeKey:scopeKey,
+        });
+        return true;
+      });
+    } catch(error) {
+      this.app.log.warn({error:redactValue(error),runId},"Bound native turn usage could not be recorded");
+      return false;
+    }
+  }
+
   private kickRunUsage(run:Run):void {
     if(this.usageReadClosed||this.usageReads.has(run.id)||this.usageReads.size>=4)return;
     const adapter=this.agentAdapters.get(run.profileId);if(!adapter?.usage)return;
@@ -1996,8 +2030,9 @@ export class ControllerService {
     this.database.saveEntity("usage-read-state",run.id,json({...record,state:"pending"}));
     const current=():boolean=>{
       if(this.usageReadClosed)return false;
+      const pending=this.database.getEntity<JsonValue>("usage-read-state",run.id) as {scopeKey?:string;state?:string}|undefined;
+      if(pending?.scopeKey===scopeKey&&pending.state==="complete")return false;
       if(isDeepStrictEqual(this.runUsageSource(run,adapter),source))return true;
-      const pending=this.database.getEntity<JsonValue>("usage-read-state",run.id) as {scopeKey?:string}|undefined;
       if(pending?.scopeKey===scopeKey)this.database.saveEntity("usage-read-state",run.id,json({...record,state:"unknown",reasonCode:"USAGE_SOURCE_CHANGED",completedAt:this.now().toISOString()}));
       return false;
     };
@@ -2021,9 +2056,9 @@ export class ControllerService {
     this.usageReads.set(run.id,{runId:run.id,profileId:run.profileId,promise});void promise.catch(error=>{if(!this.usageReadClosed)this.app.log.warn({error:redactValue(error),runId:run.id},"Usage persistence failed");});
   }
 
-  private recordProfileUsage(context:UsageContext,usage:Record<string,unknown>):boolean {
+  private recordProfileUsage(context:UsageContext,usage:Record<string,unknown>,notify=true):boolean {
     const hasObservations=usage.observations!==undefined;
-    const recorded=hasObservations&&this.saveUsageObservations(usage.observations,context);
+    const recorded=hasObservations&&this.saveUsageObservations(usage.observations,context,notify);
     const reportedTokens = usage.tokens as { input?: unknown; output?: unknown; cachedInput?: unknown } | undefined;
     if ((!hasObservations||recorded) && reportedTokens && Number.isSafeInteger(reportedTokens.input) && Number.isSafeInteger(reportedTokens.output) && Number(reportedTokens.input) >= 0 && Number(reportedTokens.output) >= 0) {
       const tokens = { input: Number(reportedTokens.input), output: Number(reportedTokens.output), ...(Number.isSafeInteger(reportedTokens.cachedInput) && Number(reportedTokens.cachedInput) >= 0 && Number(reportedTokens.cachedInput) <= Number(reportedTokens.input) ? { cachedInput: Number(reportedTokens.cachedInput) } : {}) };

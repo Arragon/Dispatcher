@@ -1,12 +1,22 @@
 import {createHash,randomUUID} from "node:crypto";
 import {isDeepStrictEqual} from "node:util";
 import {mergeTurnObservation,type NativeBinding,type NativeBindingEvent,type NativeTurnFact,type TurnObservation} from "@dispatcher/domain";
-import {AdapterContractError,assertAdapterWriteAdmission,type AdapterSession,type NativeEventSink,type NativeObserverBegin} from "./contracts.js";
+import {AdapterContractError,assertAdapterWriteAdmission,type AdapterSession,type BoundNativeTurnUsage,type NativeEventSink,type NativeObserverBegin,type NativeTurnUsage} from "./contracts.js";
 import {assertSessionModelBinding} from "./execution-selection.js";
 import type {SessionStore} from "./generic.js";
 
 const validId=(value:unknown):value is string=>typeof value==="string"&&value.length>0&&value.length<=512&&Array.from(value).every(character=>character.charCodeAt(0)>=32&&character.charCodeAt(0)!==127);
-export type NativeTurnObserver=((fact:NativeTurnFact)=>Promise<void>)&{canProject:()=>boolean};
+export type NativeTurnObserver=((fact:NativeTurnFact,usage?:NativeTurnUsage)=>Promise<void>)&{canProject:()=>boolean};
+export function bindNativeTurnUsage(session:AdapterSession,nativeSessionId:string,usage:NativeTurnUsage):BoundNativeTurnUsage|undefined {
+ if(session.providerSessionId!==nativeSessionId||!session.turnId||!session.profileId||!session.execution)return;
+ const tokens=Object.fromEntries(usage.metrics.filter(metric=>["input","output","cachedInput"].includes(metric.name)).map(metric=>[metric.name,Number(metric.value)]));
+ return {tokens,observations:[{
+  version:1,eventId:session.turnId+":usage",profileId:session.profileId,runId:session.runId,sessionId:session.id,
+  nativeSessionId,turnId:session.turnId,generation:session.execution.generation,attempt:session.execution.attempt,
+  scope:"turn",mode:"snapshot",observedAt:usage.observedAt,collectedAt:new Date().toISOString(),source:"native-result",
+  completeness:"complete",metrics:usage.metrics,
+ }]};
+}
 /** Binds each producer to one reserved invocation and its original Controller authority. */
 export class NativeBindingEvents {
  private readonly observers=new WeakMap<NativeTurnObserver,{sessionId:string;invocationId:string}>();
@@ -64,7 +74,7 @@ export class NativeBindingEvents {
    const current=this.store.load(sessionId);
    return Boolean(current&&current.runId===session.runId&&current.profileId===profileId&&current.backendId===session.backendId&&current.nativeInvocationId===invocationId&&isDeepStrictEqual(current.execution,execution)&&ownsAuthority()===true);
   };
-  const emit=async(fact:NativeTurnFact)=>{
+  const emit=async(fact:NativeTurnFact,usage?:NativeTurnUsage)=>{
    try{
     this.assertIdentity(sessionId);if(!canProject())throw new AdapterContractError("STALE_NATIVE_OBSERVER","Native observation authority changed");
     const current=this.store.load(sessionId)!;assertSessionModelBinding(current,session);
@@ -75,8 +85,9 @@ export class NativeBindingEvents {
     try{this.store.save({...current,turnObservation:retained,updatedAt:retained.observedAt});}catch(error){this.retainFailure(sessionId,invocationId);throw error;}
     const id=createHash("sha256").update(JSON.stringify([sessionId,session.runId,execution,invocationId,fact.nativeSessionId,turn.state,turn.nativeRequestId,turn.nativeMessageId,turn.nativeTurnId])).digest("hex");
     const event:NativeBindingEvent={version:1,id,sessionId,runId:session.runId,profileId,backendId:session.backendId,...execution,nativeSessionId:fact.nativeSessionId,nativeBinding:structuredClone(current.nativeBinding),turn};
+    const boundUsage=usage&&fact.state==="completed"&&fact.nativeTurnId?bindNativeTurnUsage(current,fact.nativeSessionId,usage):undefined;
     // A rejected durable sink remains uncertain even if authority expired during its await.
-    try{await sink(event);}catch(error){this.retainFailure(sessionId,invocationId);throw error;}
+    try{if(boundUsage)await sink(event,boundUsage);else await sink(event);}catch(error){this.retainFailure(sessionId,invocationId);throw error;}
    }catch(error){this.retainFailure(sessionId,invocationId,canProject);throw error;}
   };
   const observer=Object.assign(emit,{canProject});this.observers.set(observer,{sessionId,invocationId});return observer;

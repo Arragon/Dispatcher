@@ -144,8 +144,10 @@ export class OpenCodeExecutionRuntime implements CliAgentBackend {
    };
    return captured.backend.start({...fresh(input),executable:this.executable.path,beforePrompt:()=>{guard();this.synchronous(input.beforePrompt!);guard();},beforeObserve:()=>{guard();this.synchronous(input.beforeObserve!);guard();},onBinding:async originalBinding=>{
     const binding=structuredClone(originalBinding);await bridge(binding,()=>input.onBinding!(structuredClone(binding)));captured.binding=structuredClone(binding);
-   },onNativeEvent:async originalFact=>{
-    const fact:NativeTurnFact=structuredClone(originalFact);if(!captured.binding||fact.nativeSessionId!==captured.binding.nativeSessionId)fail("OPENCODE_BINDING_SCOPE_CHANGED");await bridge(captured.binding,()=>input.onNativeEvent!(fact));
+   },onNativeEvent:async (originalFact,originalUsage)=>{
+    const fact:NativeTurnFact=structuredClone(originalFact),usage=structuredClone(originalUsage);
+    if(!captured.binding||fact.nativeSessionId!==captured.binding.nativeSessionId)fail("OPENCODE_BINDING_SCOPE_CHANGED");
+    await bridge(captured.binding,()=>usage?input.onNativeEvent!(fact,usage):input.onNativeEvent!(fact));
    }});
   })().catch(async error=>{
    const failure=error instanceof AdapterStartError?error:new AdapterStartError(invoked?"unknown":"not-created","OPENCODE_RUNTIME_ADMISSION_FAILED","OpenCode runtime admission requires reconciliation");

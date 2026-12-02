@@ -2,7 +2,7 @@ import {realpathSync,statSync} from "node:fs";
 import {isAbsolute} from "node:path";
 import {isDeepStrictEqual} from "node:util";
 import {isExecutionContextRef,validateExecutionBinding,type ExecutionContextRef,type NativeBinding,type NativeTurnFact} from "@dispatcher/domain";
-import {AdapterContractError,AdapterStartError} from "./contracts.js";
+import {AdapterContractError,AdapterStartError,type NativeTurnUsage} from "./contracts.js";
 import {freezeExecutionSelection} from "./execution-selection.js";
 import type {CliAgentBackend,CliStartInput,CliTurn,CliTurnResult,NormalizedCliEvent} from "./ecosystem-cli.js";
 import type {LocalRuntimeDisconnect} from "./interaction-contracts.js";
@@ -113,7 +113,10 @@ export class OpenCodeV2ExecutionBackend implements CliAgentBackend {
   const input={...original,...(original.nativeInput?{nativeInput:structuredClone(original.nativeInput)}:{}),...(original.executionRef?{executionRef:structuredClone(original.executionRef)}:{})};
   const model=this.validate(input);if(this.admitted)fail("OPENCODE_SESSION_ALREADY_ADMITTED");this.admitted=true;
   const native=input.nativeInput!,events:NormalizedCliEvent[]=[];let completed=false;
-  const emit=(originalFact:NativeTurnFact)=>{const fact=structuredClone(originalFact);return this.fact(input,()=>input.onNativeEvent!(fact));};
+  const emit=(originalFact:NativeTurnFact,usage?:NativeTurnUsage)=>{
+   const fact=structuredClone(originalFact);
+   return this.fact(input,()=>usage?input.onNativeEvent!(fact,structuredClone(usage)):input.onNativeEvent!(fact));
+  };
   let acquired:Host|Promise<Host>;try{this.guard(input);acquired=this.factory(structuredClone(this.scope));}catch(error){throw this.error(error);}
   this.opening=this.track(Promise.resolve(acquired).then(host=>{this.host=host;if(this.closed)void this.cleanHost();return host;}));
   const preparation=this.track((async()=>{
@@ -137,7 +140,7 @@ export class OpenCodeV2ExecutionBackend implements CliAgentBackend {
     if(result.state!=="pending"){
      let state:CliTurnResult["state"]=result.state==="succeeded"?"completed":result.state==="interrupted"?"cancelled":"failed";
      let summary=result.summary??`Native turn ${result.state}`;
-     try{const persisted=await this.bounded(emit({state:state==="completed"?"completed":"failed",nativeSessionId:binding.nativeSessionId,nativeMessageId:result.nativeMessageId,...(result.nativeTerminalMessageId?{nativeTurnId:result.nativeTerminalMessageId}:{}),observedAt:new Date().toISOString()}),500);if(!persisted.settled){this.persistenceFailed=true;this.port?.markDisconnected();state="failed";}}catch{state="failed";}
+     try{const persisted=await this.bounded(emit({state:state==="completed"?"completed":"failed",nativeSessionId:binding.nativeSessionId,nativeMessageId:result.nativeMessageId,...(result.nativeTerminalMessageId?{nativeTurnId:result.nativeTerminalMessageId}:{}),observedAt:new Date().toISOString()},state==="completed"?result.usage:undefined),500);if(!persisted.settled){this.persistenceFailed=true;this.port?.markDisconnected();state="failed";}}catch{state="failed";}
      if(state==="failed")summary="Native OpenCode execution requires reconciliation";
      if(state==="completed"&&result.usage)events.push({type:"usage",nativeSessionId:binding.nativeSessionId,...result.usage});
      events.push(state==="completed"?{type:"activity",summary,providerSessionId:binding.nativeSessionId,executionEvidence:true}:{type:"failure",reason:summary});

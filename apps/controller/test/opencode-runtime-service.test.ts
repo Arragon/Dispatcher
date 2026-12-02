@@ -26,26 +26,31 @@ afterEach(async()=>{for(const f of fixtures.splice(0)){if(!f.manualClose)await f
 const json=(value:unknown):JsonValue=>JSON.parse(JSON.stringify(value)) as JsonValue;
 function registry(service:ControllerService){return service["agentAdapters"];}
 type FixtureHost={ready:()=>Promise<OpenCodeV2InteractionPort>;disconnectLocal:()=>Promise<LocalRuntimeDisconnect>};
-async function fixture(options:{enabled?:boolean;executable?:"missing"|"directory"|"non-executable";cleanup?:Partial<LocalRuntimeDisconnect>;acquire?:(host:FixtureHost)=>FixtureHost|Promise<FixtureHost>;turnReadGate?:()=>Promise<void>;unconfirmedTurn?:boolean}={}){
+async function fixture(options:{enabled?:boolean;executable?:"missing"|"directory"|"non-executable";cleanup?:Partial<LocalRuntimeDisconnect>;acquire?:(host:FixtureHost)=>FixtureHost|Promise<FixtureHost>;turnReadGate?:()=>Promise<void>;unconfirmedTurn?:boolean;reportedUsage?:boolean}={}){
  const root=realpathSync(mkdtempSync(join(tmpdir(),"dispatcher-opencode-compose-"))),repo=join(root,"repo"),executable=join(root,"native.cjs");mkdirSync(repo);writeFileSync(executable,"#!"+process.execPath+"\nthrow Error('stub must never execute');\n");chmodSync(executable,0o700);
  execFileSync("git",["init","--initial-branch=main",repo]);execFileSync("git",["-C",repo,"config","user.email","fixture@example.invalid"]);execFileSync("git",["-C",repo,"config","user.name","Fixture"]);writeFileSync(join(repo,"README.md"),"fixture\n");execFileSync("git",["-C",repo,"add","README.md"]);execFileSync("git",["-C",repo,"commit","-m","fixture"]);
  const ports:Array<{scope:OpenCodeV2OwnedScope;port:OpenCodeV2InteractionPort;backend:OpenCodeV2ExecutionBackend;posts:string[];requests:string[];disconnect:ReturnType<typeof vi.fn>;inputs:CliStartInput[];bodies:unknown[]}>=[];
  const factory=vi.fn((scope:OpenCodeV2OwnedScope,ref:ExecutionContextRef)=>{
   const posts:string[]=[],requests:string[]=[],inputs:CliStartInput[]=[],bodies:unknown[]=[],native="ses_"+ref.id.replaceAll(":","_"),at=Date.now();let prompt="";
-  // Pin the reviewed 2.0.26 protocol explicitly; its current session/message schema is shared with 2.0.22.
-  const port=new OpenCodeV2InteractionPort({...scope,protocolVersion:"2.0.26"},{request:async input=>{input.beforeSend?.();requests.push(`${input.method} ${input.path}`);if(input.method==="POST"){posts.push(input.path);bodies.push(structuredClone(input.body));}
-   if(input.path==="/api/info")return {version:"2.0.26",pid:123,urls:[],paths:{tmp:"/tmp"}};
+  const protocolVersion=options.reportedUsage?"2.2.0":"2.0.26";
+  const port=new OpenCodeV2InteractionPort({...scope,protocolVersion,...(options.reportedUsage?{server:{pid:123,tmpDirectory:"/tmp",ownership:"owned",shared:false}}:{})},{request:async input=>{input.beforeSend?.();requests.push(`${input.method} ${input.path}`);if(input.method==="POST"){posts.push(input.path);bodies.push(structuredClone(input.body));}
+   if(input.path==="/api/info")return {version:protocolVersion,pid:123,urls:[],paths:{tmp:"/tmp"}};
    if(input.path==="/api/location")return {directory:scope.workspacePath,project:{id:"project",directory:scope.workspacePath,canonical:scope.workspacePath}};
    if(input.path==="/api/session"||input.path==="/api/session/"+native)return {data:{id:native,projectID:"project",model:{providerID:"provider",id:"model"},permissions:[],location:{directory:scope.workspacePath},time:{created:at,updated:at}}};
    if(input.path==="/api/session/active")return {data:{}};if(input.path.endsWith("/inbox")||input.path.endsWith("/permission"))return {data:[]};
    if(input.path.endsWith("/prompt")){prompt=(input.body as {text:string}).text;return {data:{id:"msg_receipt",sessionID:native,type:"user",payload:{text:prompt},delivery:"queue",time:{created:at}}};}
-   if(input.path.endsWith("/message")){await options.turnReadGate?.();return {data:[{id:"msg_receipt",type:"user",text:prompt,time:{created:at}},...(options.unconfirmedTurn?[]:[{id:"msg_done",type:"idle",outcome:"succeeded",time:{created:at}}])],cursor:{previous:null,next:null}};}throw Error(input.path);
+   if(input.path.endsWith("/message")){await options.turnReadGate?.();return {data:[
+     {id:"msg_receipt",type:"user",text:prompt,time:{created:at}},
+     ...(options.reportedUsage?[{id:"msg_answer",type:"assistant",model:{providerID:"provider",id:"model"},
+       time:{created:at,completed:at},content:[],tokens:{input:15,output:4,reasoning:2,cache:{read:3,write:1}}}]:[]),
+     ...(options.unconfirmedTurn?[]:[{id:"msg_done",type:"idle",outcome:"succeeded",time:{created:at}}]),
+   ],cursor:{previous:null,next:null}};}throw Error(input.path);
   }});
   const disconnect=vi.fn(async():Promise<LocalRuntimeDisconnect>=>{port.markDisconnected();return {version:1,connection:"closed",ownedRoot:"exited",callbacks:"drained",backgroundTools:"unknown",nativeSessionDeleted:false,...options.cleanup};});
   const backend=new OpenCodeV2ExecutionBackend({scope,executionRef:ref,hostFactory:()=>{const host={ready:async()=>port,disconnectLocal:disconnect};return options.acquire?options.acquire(host):host;}}),start=backend.start.bind(backend);
   vi.spyOn(backend,"start").mockImplementation(input=>{inputs.push(input);return start(input);});ports.push({scope,port,backend,posts,requests,disconnect,inputs,bodies});return backend;
  });
- const service=new ControllerService({dataDirectory:join(root,"data"),ownerToken:"fixture-owner",secretStore:new EncryptedLocalSecretStore(join(root,"vault"),"synthetic-opencode-runtime-master"),withRunner:true,opencodeExecutionFactory:factory,directoryPicker:async()=>repo});const holder={service,root,manualClose:false};fixtures.push(holder);await service.start({listen:false});
+ const service=new ControllerService({dataDirectory:join(root,"data"),ownerToken:"fixture-owner",secretStore:new EncryptedLocalSecretStore(join(root,"vault"),"synthetic-opencode-runtime-master"),withRunner:true,opencodeExecutionFactory:factory,directoryPicker:async()=>repo,...(options.reportedUsage?{backgroundWorker:{enabled:false}}:{})});const holder={service,root,manualClose:false};fixtures.push(holder);await service.start({listen:false});
  const config=structuredClone(service.configuration.current().config);if(options.executable==="non-executable")chmodSync(executable,0o600);
  config.agentProfiles=[{id:"p",alias:"P",provider:"opencode",runnerId:"local",...(options.enabled===false?{enabled:false}:{}),settings:{executable:options.executable==="missing"?join(root,"missing"):options.executable==="directory"?repo:executable},nativeInteraction:{mode:"compatible",backendId:"opencode-server-v2",executionLocation:"managed-worktree"}}];config.repositories=[{id:"repo",root:repo,defaultBaseRef:"main",scopePaths:[],verificationCommands:[]}];
  const apply=()=>service.configuration.applyPlan(service.configuration.buildPlan(config,"owner","fixture").id,{confirmed:true});
@@ -166,6 +171,45 @@ it.each(["QUEUED","RUNNING"] as const)("recovers a consistent %s OpenCode execut
   for(const operation of ["continue","steer","approval","verify","deliver"] as const)expect(restored["nativeInteractions"].authorizeInteraction({id:"owner",roles:["operator"],profileId:"p"},operation,fence).allowed).toBe(false);
   const advance=await restored.app.inject({method:"POST",url:`/api/runs/${run.id}/advance`,headers});expect(advance.statusCode).toBe(409);
   expect(f.factory).toHaveBeenCalledOnce();expect(f.ports[0]!.requests).toEqual(requests);expect(f.ports[0]!.disconnect).toHaveBeenCalledOnce();
+ }finally{await restored.stop();}
+});
+it("persists original OpenCode turn usage with background collection disabled and reads it after restart",async()=>{
+ const finish=Promise.withResolvers<void>(),stale=Promise.withResolvers<Record<string,unknown>>();
+ const f=await fixture({reportedUsage:true,turnReadGate:()=>finish.promise}),run=await f.create("metered-restart");
+ let session:Awaited<ReturnType<typeof f.start>>;
+ try{
+  session=await f.start(run);
+  const adapter=registry(f.service).get("p")!,collect=vi.spyOn(adapter,"usage").mockReturnValueOnce(stale.promise);
+  f.service["kickRunUsage"](f.service.database.getEntity("run",run.id) as unknown as Run);
+  await vi.waitFor(()=>expect(collect).toHaveBeenCalledOnce());
+  const pending=f.service["usageReads"].get(run.id)!.promise;
+  finish.resolve();
+  await expect(adapter.result(session.id)).resolves.toMatchObject({state:"COMPLETED"});
+  stale.resolve({state:"UNKNOWN"});
+  await pending;
+ }finally{finish.resolve();stale.resolve({state:"UNKNOWN"});}
+ const read=async(service:ControllerService)=>{
+  const response=await service.app.inject({url:`/api/usage?runId=${run.id}`,headers:{authorization:"Bearer fixture-owner"}});
+  expect(response.statusCode,response.body).toBe(200);
+  return response.json();
+ };
+ const original=await read(f.service);
+ expect(original.observations).toEqual([expect.objectContaining({
+  nativeSessionId:session.providerSessionId,turnId:session.turnId,attempt:run.attempt,generation:run.generation,source:"native-result",
+  metrics:expect.arrayContaining([{name:"input",unit:"tokens",value:"19"},{name:"output",unit:"tokens",value:"6"}]),
+ })]);
+ expect(f.service.database.getEntity("run-telemetry",run.id)).toMatchObject({tokens:{input:19,output:6,cachedInput:3}});
+ expect(f.service.database.getEntity("usage-read-state",run.id)).toMatchObject({state:"complete"});
+ expect(original.errors).toEqual([]);
+ const requests=[...f.ports[0]!.requests];
+ await f.service.stop();f.holder.manualClose=true;
+ const restored=new ControllerService({dataDirectory:join(f.root,"data"),ownerToken:"fixture-owner",withRunner:true,
+  opencodeExecutionFactory:f.factory,backgroundWorker:{enabled:false}});
+ try{
+  await restored.start({listen:false});
+  expect((await read(restored)).observations).toEqual(original.observations);
+  expect(f.factory).toHaveBeenCalledOnce();
+  expect(f.ports[0]!.requests).toEqual(requests);
  }finally{await restored.stop();}
 });
 it("qualifies only stored OpenCode records without writes or a physical executable",async()=>{

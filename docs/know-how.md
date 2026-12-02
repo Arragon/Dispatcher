@@ -316,6 +316,8 @@
   ledger includes cache reads and writes in input and reasoning in output.
   It requires the completed private session's exact model and bounded message
   history. Missing or ambiguous counters leave the turn's use unknown.
+  The Controller records bound usage with the accepted terminal fact so an
+  intervening restart before the next usage poll cannot lose that observation.
   [OpenCode 2.2.0 usage source](https://github.com/anomalyco/opencode/blob/v2.2.0/packages/core/src/session/usage.ts)
 - Headless CLI errors can be JSON on stdout with exit code zero. Inspect native
   error records, retain resource evidence across later output, and distinguish
