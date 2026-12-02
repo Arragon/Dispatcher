@@ -84,7 +84,7 @@ export interface NativeObserverContext {
   generation?:number;attempt?:number;leaseId?:string;
 }
 export type NativeObserverBegin=(context:NativeObserverContext)=>(()=>boolean);
-export type NativeTurnUsage=Pick<UsageObservationV1,"observedAt"|"metrics">;
+export type NativeTurnUsage=Pick<UsageObservationV1,"observedAt"|"metrics">&{inputAcceptedAt?:string};
 export type BoundNativeTurnUsage={observations:[UsageObservationV1];tokens:Record<string,number>};
 export type NativeEventSink=(event:NativeBindingEvent,usage?:BoundNativeTurnUsage)=>void|Promise<void>;
 export type AdapterStartOutcome={kind:"created";session:AdapterSession}|{kind:"not-created"|"unknown";code:string;diagnostic?:string};

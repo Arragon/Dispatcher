@@ -4,6 +4,7 @@ import {mergeTurnObservation,type NativeBinding,type NativeBindingEvent,type Nat
 import {AdapterContractError,assertAdapterWriteAdmission,type AdapterSession,type BoundNativeTurnUsage,type NativeEventSink,type NativeObserverBegin,type NativeTurnUsage} from "./contracts.js";
 import {assertSessionModelBinding} from "./execution-selection.js";
 import type {SessionStore} from "./generic.js";
+import {recordModelInvocation} from "./model-invocation.js";
 
 const validId=(value:unknown):value is string=>typeof value==="string"&&value.length>0&&value.length<=512&&Array.from(value).every(character=>character.charCodeAt(0)>=32&&character.charCodeAt(0)!==127);
 export type NativeTurnObserver=((fact:NativeTurnFact,usage?:NativeTurnUsage)=>Promise<void>)&{canProject:()=>boolean};
@@ -82,10 +83,19 @@ export class NativeBindingEvents {
     if(!current.nativeBinding||fact.nativeSessionId!==current.providerSessionId||current.nativeBinding.nativeSessionId!==fact.nativeSessionId)throw new AdapterContractError("NATIVE_IDENTITY_CHANGED","Native observation changed identity");
     const turn:TurnObservation={id:fact.nativeTurnId??invocationId,invocationId,source:fact.nativeTurnId?"native":"dispatcher",state:fact.state,observedAt:fact.observedAt,...(fact.nativeRequestId?{nativeRequestId:fact.nativeRequestId}:{}),...(fact.nativeMessageId?{nativeMessageId:fact.nativeMessageId}:{}),...(fact.nativeTurnId?{nativeTurnId:fact.nativeTurnId}:{})};
     const retained=mergeTurnObservation(current.turnObservation,turn);
-    try{this.store.save({...current,turnObservation:retained,updatedAt:retained.observedAt});}catch(error){this.retainFailure(sessionId,invocationId);throw error;}
+    const boundUsage=usage&&fact.state==="completed"&&fact.nativeTurnId?bindNativeTurnUsage(current,fact.nativeSessionId,usage):undefined;
+    try{
+     const selection=current.executionSelection;
+     // OpenCode queues prompts. Only a matched result with verified model usage proves a submission.
+     if(current.backendId==="opencode-server-v2"&&boundUsage&&!current.modelInvocationId
+       &&fact.nativeMessageId&&isDeepStrictEqual(retained,turn)&&selection?.selectionType==="explicit-model"
+       &&selection.requestedModel&&usage?.inputAcceptedAt&&Date.parse(usage.inputAcceptedAt)<=Date.parse(usage.observedAt)){
+      recordModelInvocation(this.store,current,"start",{id:selection.requestedModel,options:selection.nativeParameters},usage.inputAcceptedAt);
+     }
+     this.store.save({...current,turnObservation:retained,updatedAt:retained.observedAt});
+    }catch(error){this.retainFailure(sessionId,invocationId);throw error;}
     const id=createHash("sha256").update(JSON.stringify([sessionId,session.runId,execution,invocationId,fact.nativeSessionId,turn.state,turn.nativeRequestId,turn.nativeMessageId,turn.nativeTurnId])).digest("hex");
     const event:NativeBindingEvent={version:1,id,sessionId,runId:session.runId,profileId,backendId:session.backendId,...execution,nativeSessionId:fact.nativeSessionId,nativeBinding:structuredClone(current.nativeBinding),turn};
-    const boundUsage=usage&&fact.state==="completed"&&fact.nativeTurnId?bindNativeTurnUsage(current,fact.nativeSessionId,usage):undefined;
     // A rejected durable sink remains uncertain even if authority expired during its await.
     try{if(boundUsage)await sink(event,boundUsage);else await sink(event);}catch(error){this.retainFailure(sessionId,invocationId);throw error;}
    }catch(error){this.retainFailure(sessionId,invocationId,canProject);throw error;}

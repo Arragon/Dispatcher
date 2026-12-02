@@ -374,7 +374,7 @@ export class OpenCodeV2InteractionPort implements NativeInteractionPort {
     await this.handshake(signal,beforeSend);const initial=await this.get(selected,signal,beforeSend),policy=this.policies.get(selected.nativeSessionId);
     if(!policy||!isDeepStrictEqual(initial.model,policy.model)||!isDeepStrictEqual(initial.permissions??[],policy.permissions))throw new OpenCodeV2Error("OPENCODE_NATIVE_POLICY_DRIFT");
     const initialTime=structuredClone(initial.time),pending:OpenCodeV2TurnResult={state:"pending",nativeSessionId:selected.nativeSessionId,nativeMessageId:accepted.nativeMessageId};
-    let found=false,priorTurnContent=false,terminal:{id:string;outcome:"succeeded"|"failed"|"interrupted";observedAt:string}|undefined,summary="",unsettled=false,cursor:string|undefined;
+    let inputAcceptedAt:string|undefined,priorTurnContent=false,terminal:{id:string;outcome:"succeeded"|"failed"|"interrupted";observedAt:string}|undefined,summary="",unsettled=false,cursor:string|undefined;
     const server=this.configuration.server;
     const ownedSession=server?.ownership==="owned"&&!server.shared&&this.serverIdentity&&this.executionContexts.has(selected.nativeSessionId);
     let totals:NativeTokenCounts|undefined=ownedSession&&this.configuration.protocolVersion==="2.2.0"
@@ -393,8 +393,8 @@ export class OpenCodeV2InteractionPort implements NativeInteractionPort {
       for(const value of response.data){
         const message=record(value),time=record(message.time);
         if(!messageId(message.id)||ids.has(message.id)||!text(message.type)||typeof time.created!=="number"||!Number.isFinite(time.created)||!Number.isFinite(new Date(time.created).getTime()))throw new OpenCodeV2Error("OPENCODE_V2_SCHEMA_INVALID");ids.add(message.id);
-        if(message.id===accepted.nativeMessageId){if(message.type!=="user"||message.text!==accepted.prompt)throw new OpenCodeV2Error("OPENCODE_TURN_IDENTITY_CHANGED");if(priorTurnContent)throw new OpenCodeV2Error("OPENCODE_EXTERNAL_INPUT_CONFLICT");found=true;continue;}
-        if(!found){
+        if(message.id===accepted.nativeMessageId){if(message.type!=="user"||message.text!==accepted.prompt)throw new OpenCodeV2Error("OPENCODE_TURN_IDENTITY_CHANGED");if(priorTurnContent)throw new OpenCodeV2Error("OPENCODE_EXTERNAL_INPUT_CONFLICT");inputAcceptedAt=new Date(time.created).toISOString();continue;}
+        if(!inputAcceptedAt){
           if(message.type==="idle"){if(!["succeeded","failed","interrupted"].includes(String(message.outcome)))throw new OpenCodeV2Error("OPENCODE_V2_SCHEMA_INVALID");priorTurnContent=false;}
           else priorTurnContent=true;
           continue;
@@ -431,7 +431,7 @@ export class OpenCodeV2InteractionPort implements NativeInteractionPort {
     await this.handshake(signal,beforeSend);const current=await this.get(selected,signal,beforeSend);this.binding(selected);
     if(this.disconnected)throw new OpenCodeV2Error("OPENCODE_RECONCILIATION_REQUIRED");
     if(!isDeepStrictEqual(current.model,policy.model)||!isDeepStrictEqual(current.permissions??[],policy.permissions))throw new OpenCodeV2Error("OPENCODE_NATIVE_POLICY_DRIFT");
-    if(!isDeepStrictEqual(current.time,initialTime)||!found||!terminal||unsettled||active[selected.nativeSessionId]||inbox.data.length||approvals.data.length)return pending;
+    if(!isDeepStrictEqual(current.time,initialTime)||!inputAcceptedAt||!terminal||unsettled||active[selected.nativeSessionId]||inbox.data.length||approvals.data.length)return pending;
     if(ownedSession){
       this.verifiedTurnHistory={
         version:1,support:"supported",level:"runtime-verified",scopeFingerprint:this.configuration.scopeFingerprint,
@@ -439,7 +439,7 @@ export class OpenCodeV2InteractionPort implements NativeInteractionPort {
       };
     }
     const usage=terminal.outcome==="succeeded"&&totals&&Object.values(totals).every(tokenCount)&&totals.input+totals.output>0
-      ? {observedAt:terminal.observedAt,metrics:Object.entries(totals).map(([name,value])=>({
+      ? {observedAt:terminal.observedAt,inputAcceptedAt,metrics:Object.entries(totals).map(([name,value])=>({
         name,value:String(value),unit:"tokens",
         ...(name==="cachedInput"||name==="cacheWrite"?{includedIn:"input"}:name==="reasoningOutput"?{includedIn:"output"}:{}),
       }))} : undefined;

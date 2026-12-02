@@ -5,7 +5,7 @@ import {join} from "node:path";
 import {afterEach,expect,it,vi} from "vitest";
 import {OpenCodeAdapter,OpenCodeV2ExecutionBackend,OpenCodeV2InteractionPort,type AgentAdapter,type CliStartInput,type LocalRuntimeDisconnect,type OpenCodeV2OwnedScope} from "@dispatcher/adapters";
 import type {ExecutionContextRef,Run} from "@dispatcher/domain";
-import {DispatcherDatabase,InteractionStore,type JsonValue} from "@dispatcher/persistence";
+import {DispatcherDatabase,InteractionStore,ModelInvocationStore,type JsonValue} from "@dispatcher/persistence";
 import {DatabaseSync} from "node:sqlite";
 import type {PiExecutionRuntime} from "../src/pi-runtime.js";
 import type {CodexExecutionRuntime} from "../src/codex-runtime.js";
@@ -250,6 +250,7 @@ it("persists original OpenCode turn usage with background collection disabled an
  let session:Awaited<ReturnType<typeof f.start>>;
  try{
   session=await f.start(run);
+  expect(new ModelInvocationStore(f.service.database).list(run.id)).toEqual([]);
   const adapter=registry(f.service).get("p")!,collect=vi.spyOn(adapter,"usage").mockReturnValueOnce(stale.promise);
   f.service["kickRunUsage"](f.service.database.getEntity("run",run.id) as unknown as Run);
   await vi.waitFor(()=>expect(collect).toHaveBeenCalledOnce());
@@ -265,6 +266,14 @@ it("persists original OpenCode turn usage with background collection disabled an
   return response.json();
  };
  const original=await read(f.service);
+ const invocations=new ModelInvocationStore(f.service.database).list(run.id);
+ expect(invocations).toEqual([expect.objectContaining({
+  id:session.turnId,sessionId:session.id,runId:run.id,nativeSessionId:session.providerSessionId,
+  backendId:"opencode-server-v2",kind:"start",model:{id:"provider/model",options:{}},
+  execution:{generation:run.generation,attempt:run.attempt,leaseId:run.leaseId},
+ })]);
+ expect(f.service.database.getEntity("adapter-session",session.id)).toMatchObject({modelInvocationId:session.turnId});
+ expect(f.service.database.handle.prepare("SELECT count(*) AS n FROM native_turn_completions").get()?.n).toBe(0);
  expect(original.observations).toEqual([expect.objectContaining({
   nativeSessionId:session.providerSessionId,turnId:session.turnId,attempt:run.attempt,generation:run.generation,source:"native-result",
   metrics:expect.arrayContaining([{name:"input",unit:"tokens",value:"19"},{name:"output",unit:"tokens",value:"6"}]),
@@ -279,6 +288,7 @@ it("persists original OpenCode turn usage with background collection disabled an
  try{
   await restored.start({listen:false});
   expect((await read(restored)).observations).toEqual(original.observations);
+  expect(new ModelInvocationStore(restored.database).list(run.id)).toEqual(invocations);
   expect(f.factory).toHaveBeenCalledOnce();
   expect(f.ports[0]!.requests).toEqual(requests);
  }finally{await restored.stop();}

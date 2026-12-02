@@ -933,6 +933,11 @@
   A new nonce, actor or task-description revision must not authorize resending
   an unconfirmed native reply. Store its original authority/message hashes and
   replay confirmed receipts before checking the now-advanced task revision.
+- OpenCode queued input starts observation. Record the model invocation only
+  after the owned server's result matches that original message and supplies
+  model-checked usage. Use the matched input's native timestamp and the same
+  lease. The ledger entry establishes a submission for that model. Workspace
+  writer qualification and provider billing still require their own evidence.
 - Retain a recovered owned Codex stop in the original invocation ledger after
   matching its session, attempt and lease. Restore review can then show when the
   original process stopped from a database-only backup. The saved Run outcome
