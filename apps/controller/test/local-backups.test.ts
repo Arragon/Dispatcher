@@ -8,7 +8,7 @@ import {fileURLToPath} from "node:url";
 import {afterEach,describe,expect,it} from "vitest";
 import {DeliveryService,FakeScmConnector,ConnectorError,pullRequestIntent,SlackMessagingConnector,SlackPostJournal} from "@dispatcher/integrations";
 import type {Run,VerificationEvidence} from "@dispatcher/domain";
-import {DispatcherDatabase,migrations,inspectDispatcherDatabase,acquireInstanceLock,databaseWriterProtocol,
+import {DispatcherDatabase,ModelInvocationStore,migrations,inspectDispatcherDatabase,acquireInstanceLock,databaseWriterProtocol,
   approveOfflineRestoreHandover,identifyRestoreReconciliationTarget,readOfflineRestoreHandover} from "@dispatcher/persistence";
 import {backupDirectoryIdentity,copyStableDatabaseSnapshot} from "../src/database-snapshot.js";
 import {createLocalDatabaseBackup,restoreLocalDatabase,reviewLocalRestore} from "../src/local-backups.js";
@@ -645,10 +645,30 @@ describe("restore review", () => {
     try {
       db.saveEntity("run", "run-1", { taskId: "task-1", generation: 2, state: "ACTIVE",
         recoveryReason: "private-notification-text" });
-      db.saveEntity("run", "run-2", {
-        taskId: "task-2", generation: 1, state: "RUNNER_UNAVAILABLE", sessionId: "session-2",
-        providerId: "codex", providerSessionId: "original-thread-2", recoveryReason: "NATIVE_OUTCOME_UNKNOWN",
-      });
+      const invocations = new ModelInvocationStore(db);
+      for (const index of [2, 3]) {
+        const runId = `run-${index}`, sessionId = `session-${index}`;
+        const providerSessionId = `original-thread-${index}`, invocationId = `invocation-${index}`;
+        const execution = { generation: 1, attempt: 1, leaseId: `lease-${index}` };
+        db.saveEntity("run", runId, {
+          id: runId, taskId: `task-${index}`, state: "RUNNER_UNAVAILABLE", sessionId, profileId: "codex-profile",
+          ...execution, leaseId: index === 3 ? "new-lease" : execution.leaseId,
+          providerId: "codex", executionSelection: { backendId: "codex-exec-json" },
+          providerSessionId, recoveryReason: "NATIVE_OUTCOME_UNKNOWN",
+        });
+        db.saveEntity("adapter-session", sessionId, {
+          id: sessionId, runId, profileId: "codex-profile", backendId: "codex-exec-json", providerSessionId,
+          modelInvocationId: invocationId, turnId: invocationId, execution,
+        });
+        invocations.append({
+          version: 1, id: invocationId, runId, sessionId, profileId: "codex-profile", backendId: "codex-exec-json",
+          kind: "start", invokedAt: now, model: { id: null, options: {} }, execution,
+        });
+        invocations.appendCompletion({
+          version: 1, invocationId, runId, sessionId, profileId: "codex-profile", backendId: "codex-exec-json",
+          providerSessionId, producer: "owned-process-group", outcome: "cancelled", completedAt: now, execution,
+        });
+      }
       db.saveEntity("scm-pr-intent", "pr-intent-1", { state: "PENDING" });
       db.saveEntity("slack-post", "post-1", { connectorId: "slack-local", state: "SENDING",
         privateText: "private-notification-text" });
@@ -675,18 +695,22 @@ describe("restore review", () => {
     const result = inspect();
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).not.toContain("private-notification-text");
-    expect(JSON.parse(result.stdout)).toMatchObject({
+    const review = JSON.parse(result.stdout);
+    expect(review).toMatchObject({
       snapshotSha256: archive.manifest.sha256, activation: "blocked", effectsAfterBackup: "unverified",
       runs: [
         { id: "run-1", taskId: "task-1", generation: 2, state: "ACTIVE" },
         { id: "run-2", taskId: "task-2", generation: 1, state: "RUNNER_UNAVAILABLE", sessionId: "session-2",
-          providerId: "codex", providerSessionId: "original-thread-2", recoveryReason: "NATIVE_OUTCOME_UNKNOWN" },
+          providerId: "codex", providerSessionId: "original-thread-2", recoveryReason: "NATIVE_OUTCOME_UNKNOWN",
+          ownedCodexStoppedAt: now },
+        { id: "run-3", state: "RUNNER_UNAVAILABLE", recoveryReason: "NATIVE_OUTCOME_UNKNOWN" },
       ],
       outbox: [{ id: "notice-1", connectorInstanceId: "slack-local", status: "PENDING" }],
       slackPosts: [{ id: "post-1", connectorId: "slack-local", state: "SENDING" }],
       runNotifications: [{ id: "pending-feedback", runId: "run-1", status: "PENDING" }],
       delivery: [{ kind: "scm-pr-intent", id: "pr-intent-1", state: "PENDING" }],
     });
+    expect(review.runs[2]).not.toHaveProperty("ownedCodexStoppedAt");
     expect(hash(source)).toBe(before);
     expect(hash(marker)).toBe(beforeMarker);
     expect(existsSync(source + "-shm")).toBe(false);

@@ -15,7 +15,7 @@ import {PiExecutionRuntime} from "./pi-runtime.js";
 import {NativeHistoryService,NativeHistoryError,type NativeHistorySource} from "./native-history.js";
 import {nativeSessionView} from "./native-session-view.js";
 import {NativeSessionRetention} from "./native-session-retention.js";
-import {isGuardedControllerStart,isReadableManagedCodexRun,isReadableManagedOpenCodeRun,isReadableManagedPiRun,isReadableManagedDevinRun,isReadableManagedCopilotRun,recoveredCodexStopTime} from "./start-recovery.js";
+import {isGuardedControllerStart,isReadableManagedCodexRun,isReadableManagedOpenCodeRun,isReadableManagedPiRun,isReadableManagedDevinRun,isReadableManagedCopilotRun,recoveredCodexStopReceipt} from "./start-recovery.js";
 import {parseNativeModelDefaultReview,qualifyNativeModelDefault,readNativeModelDefaultEvidence} from "./model-defaults.js";
 import {isExecutionContextRef,nativeBindingKey,normalizeNativeBinding,type NativeDriftPolicy,type NativeBinding,type InteractionCapabilities,type NativeResponse,type RunGitDelivery,type ScmDeliverySelection,type MutationFence,type ExecutionContextRef,type NativeControlView,type NativeObservation,type Session,type NativeModelInvocation,type NativeTurnCompletion} from "@dispatcher/domain";
 import {NativeInteractions,InteractionGuardError,type ControllerInteractionOperation,type InteractionPrincipal} from "./native-interactions.js";
@@ -834,7 +834,27 @@ export class ControllerService {
       if(result.statusCode!==200)throw new InputReceiptError("INPUT_OUTCOME_UNKNOWN","Original native input did not acknowledge acceptance");
     }});
     this.reconcileLocalStartJournals();
+    this.retainRecoveredCodexStops();
     this.registerRoutes();
+  }
+
+  private retainRecoveredCodexStops(): void {
+    const candidates = this.database.handle.prepare(`
+      SELECT document_json FROM entities WHERE kind='run'
+        AND json_extract(document_json,'$.state')='RUNNER_UNAVAILABLE'
+        AND json_extract(document_json,'$.providerId')='codex'
+        AND json_extract(document_json,'$.recoveryReason')='NATIVE_OUTCOME_UNKNOWN'
+    `).all();
+    const invocations = new ModelInvocationStore(this.database);
+    for (const row of candidates) {
+      const run = JSON.parse(String(row.document_json)) as Run;
+      try {
+        const receipt = recoveredCodexStopReceipt(this.database, run, this.options.dataDirectory);
+        if (receipt && !invocations.completion(receipt.invocationId)) invocations.appendCompletion(receipt);
+      } catch (error) {
+        this.app.log.warn({ error: redactValue(error), runId: run.id }, "Recovered Codex stop receipt could not be retained");
+      }
+    }
   }
 
   private saveStartupReceipts(run:Run):void {
@@ -988,6 +1008,7 @@ export class ControllerService {
       if(this.allNativeRuntimes().some(({runtime})=>runtime.hasUnclosedHosts()||"hasActiveOperations" in runtime&&runtime.hasActiveOperations()))runtimeStopErrors.push(new AdapterContractError("NATIVE_RUNTIME_CLEANUP_UNKNOWN","Owned native callbacks or processes remain unconfirmed; preserve the database for reconciliation"));
       if(runtimeStopErrors.length===1)throw runtimeStopErrors[0];
       if(runtimeStopErrors.length)throw new AggregateError(runtimeStopErrors,"Native runtime shutdown could not be fully recorded");
+      this.retainRecoveredCodexStops();
       this.database.checkpoint();
       this.database.close();
       this.listening = false;
@@ -5850,7 +5871,7 @@ export class ControllerService {
         historyRead.support = "supported";
         historyRead.level = "runtime-verified";
       }
-      const ownedCodexStoppedAt=recoveredCodexStopTime(this.database,run,this.options.dataDirectory);
+      const ownedCodexStoppedAt=recoveredCodexStopReceipt(this.database,run,this.options.dataDirectory)?.completedAt;
       return {run,contract,nativeSession,...(ownedCodexStoppedAt?{ownedCodexStoppedAt}:{})};
     });
     this.app.get<{Params:{id:string}}>("/api/runs/:id/control",async(request,reply)=>{

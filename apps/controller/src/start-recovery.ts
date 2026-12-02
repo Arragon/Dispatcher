@@ -1,5 +1,5 @@
 import {isDeepStrictEqual} from "node:util";
-import {isExecutionContextRef,normalizeNativeBinding,validateExecutionBinding,type Run,type Session} from "@dispatcher/domain";
+import {isExecutionContextRef,normalizeNativeBinding,validateExecutionBinding,type NativeTurnCompletion,type Run,type Session} from "@dispatcher/domain";
 import {readCodexStopReceipt,type AdapterSession} from "@dispatcher/adapters";
 import {InteractionStore,ModelInvocationStore,type DispatcherDatabase,type JsonValue} from "@dispatcher/persistence";
 import {contentHash} from "./task-publications.js";
@@ -31,7 +31,7 @@ export function isGuardedControllerStart(database:DispatcherDatabase,run:Run):bo
 }
 
 /** The receipt is an observation about the interrupted process, independent of the Task outcome. */
-export function recoveredCodexStopTime(database:DispatcherDatabase,run:Run,dataDirectory:string):string|undefined {
+export function recoveredCodexStopReceipt(database:DispatcherDatabase,run:Run,dataDirectory:string):NativeTurnCompletion|undefined {
   if (run.state!=="RUNNER_UNAVAILABLE" || run.recoveryReason!=="NATIVE_OUTCOME_UNKNOWN" || run.providerId!=="codex" ||
       run.executionSelection?.backendId!=="codex-exec-json" || !run.providerSessionId || !isGuardedControllerStart(database,run)) return;
 
@@ -45,7 +45,7 @@ export function recoveredCodexStopTime(database:DispatcherDatabase,run:Run,dataD
 
   return readCodexStopReceipt(dataDirectory,{
     invocationId:invocation.id,runId:run.id,sessionId:run.sessionId,profileId:run.profileId,execution,
-  },run.providerSessionId,invocation.invokedAt)?.completedAt;
+  },run.providerSessionId,invocation.invokedAt);
 }
 
 /** Checks stored agreement only; provider wrappers decide which bound shapes are readable. */

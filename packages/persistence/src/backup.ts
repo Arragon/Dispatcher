@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { isGitDeliveryTarget, type DeliveryEvidence } from "@dispatcher/domain";
+import { isGitDeliveryTarget, type DeliveryEvidence, type NativeModelInvocation, type NativeTurnCompletion, type Run } from "@dispatcher/domain";
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
@@ -87,6 +87,40 @@ function withPreparedRestore<T>(path: string, read: (db: DatabaseSync, schemaVer
   }
 }
 
+function readOwnedCodexStopTime(db: DatabaseSync, runId: string): string | undefined {
+  const row = db.prepare(`
+    SELECT r.document_json AS run, s.document_json AS adapter, m.record_json AS invocation, c.record_json AS receipt
+    FROM entities r
+    JOIN entities s ON s.kind='adapter-session' AND s.id=json_extract(r.document_json,'$.sessionId')
+      AND json_extract(s.document_json,'$.providerSessionId')=json_extract(r.document_json,'$.providerSessionId')
+    JOIN native_model_invocations m ON m.run_id=r.id AND m.session_id=s.id
+      AND m.id=json_extract(s.document_json,'$.modelInvocationId') AND m.id=json_extract(s.document_json,'$.turnId')
+    JOIN native_turn_completions c ON c.invocation_id=m.id
+    WHERE r.kind='run' AND r.id=?
+  `).get(runId);
+  if (!row) return;
+  const run = JSON.parse(String(row.run)) as Run;
+  const invocation = JSON.parse(String(row.invocation)) as NativeModelInvocation | null;
+  const receipt = JSON.parse(String(row.receipt)) as NativeTurnCompletion | null;
+  const adapter = JSON.parse(String(row.adapter)) as Pick<NativeModelInvocation, "runId" | "profileId" | "backendId" | "execution"> | null;
+  if (!invocation || !receipt || run.id !== runId || !run.providerSessionId ||
+      run.executionSelection?.backendId !== "codex-exec-json" || !Number.isSafeInteger(run.attempt) ||
+      !Number.isSafeInteger(run.generation) || !run.leaseId) return;
+  const execution = { generation: run.generation, attempt: run.attempt, leaseId: run.leaseId };
+  const matchesRun = (record: NativeModelInvocation | NativeTurnCompletion) => record.version === 1 &&
+    record.runId === runId && record.sessionId === run.sessionId && record.profileId === run.profileId &&
+    record.backendId === "codex-exec-json" && isDeepStrictEqual(record.execution, execution);
+  if (!adapter || adapter.runId !== run.id || adapter.profileId !== run.profileId ||
+      adapter.backendId !== "codex-exec-json" || !isDeepStrictEqual(adapter.execution, execution) ||
+      !matchesRun(invocation) || !matchesRun(receipt) || receipt.invocationId !== invocation.id ||
+      receipt.producer !== "owned-process-group" || receipt.outcome !== "cancelled" ||
+      receipt.providerSessionId !== run.providerSessionId ||
+      (invocation.nativeSessionId !== undefined && invocation.nativeSessionId !== run.providerSessionId) ||
+      typeof receipt.completedAt !== "string" || receipt.completedAt.length > 64 ||
+      !(Date.parse(receipt.completedAt) >= Date.parse(invocation.invokedAt))) return;
+  return receipt.completedAt;
+}
+
 export function readRestoreReview(path: string) {
   return withPreparedRestore(path, (db, schemaVersion, snapshotSha256) => {
     const rows = (query: string) => {
@@ -97,6 +131,7 @@ export function readRestoreReview(path: string) {
       }
       return result;
     };
+    const hasStopReceipts = hasTable(db, "native_model_invocations") && hasTable(db, "native_turn_completions");
     return {
       version: 1 as const, schemaVersion, snapshotSha256,
       activation: "blocked" as const, effectsAfterBackup: "unverified" as const,
@@ -118,7 +153,12 @@ export function readRestoreReview(path: string) {
             ('NATIVE_OUTCOME_UNKNOWN', 'VERIFICATION_OUTCOME_UNKNOWN', 'REMOTE_RECONCILE_REQUIRED', 'REMOTE_LEASE_INVALID')
             THEN json_extract(document_json, '$.recoveryReason') END AS recoveryReason
         FROM entities WHERE kind='run' ORDER BY id
-      `),
+      `).map(run => {
+        if (!hasStopReceipts || run.providerId !== "codex" || run.state !== "RUNNER_UNAVAILABLE" ||
+            run.recoveryReason !== "NATIVE_OUTCOME_UNKNOWN" || typeof run.id !== "string") return run;
+        const ownedCodexStoppedAt = readOwnedCodexStopTime(db, run.id);
+        return ownedCodexStoppedAt ? { ...run, ownedCodexStoppedAt } : run;
+      }),
       outbox: rows(`
         SELECT substr(id, 1, 513) AS id, substr(connector_instance_id, 1, 513) AS connectorInstanceId,
           substr(status, 1, 513) AS status, attempt
