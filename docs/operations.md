@@ -586,6 +586,19 @@ bounded history reconstruction. It records its script hash and rechecks package
 integrity; failed runs retain temporary evidence. These workloads do not qualify
 browser rendering, real provider throughput, native writer release or a soak Gate.
 
+```bash
+pnpm benchmark -- --scenario mixed --duration 28800 --release-dir /absolute/staged-release
+```
+
+The mixed scenario uses the installed, signed-in Codex CLI to run a verified
+local task at the start and every 30 minutes. It also holds an authenticated SSE
+stream and paginates synthetic history every five minutes. A short run can use
+`--duration 120`. Set `--codex-home`, `--codex-model` or `--mixed-task-interval`
+to select an account directory, model or task cadence. The report records the
+measured interval, completed tasks, native model invocations, history reads,
+SSE bytes and Controller resources. Full soak acceptance still requires the
+remaining process and I/O measurements listed in the plan.
+
 The metering harness seeds 1k active and 10k historical synthetic Runs, then
 collects all 11k through the Controller's guarded usage reader. Fleet must respond
 while four normalized fixture reads are held. Fifteen active-cache passes and
