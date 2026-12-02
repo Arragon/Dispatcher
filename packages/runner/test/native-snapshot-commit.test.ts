@@ -103,6 +103,24 @@ function traceGit(f:Fixture,index:string):void{
  writeFileSync(join(bin,"git"),program);chmodSync(join(bin,"git"),0o755);vi.stubEnv("PATH",`${bin}:${process.env.PATH}`);
 }
 
+it("scans the worktree status once after checking the Git policy",()=>using(async f=>{
+ const input=await f.prepare();
+ const index=f.gitAt(f.workspace.path,"rev-parse","--path-format=absolute","--git-path","index");
+ traceGit(f,index);
+ const observation=await f.manager.observeSnapshotCommit(f.workspace,input.candidate.tree,Object.freeze({...process.env}));
+ expect(observation).toMatchObject({status:"",indexMatches:true,files:[]});
+ const calls=readFileSync(join(f.directory,"raw-git.jsonl"),"utf8").trim().split("\n").map(line=>(JSON.parse(line) as {args:string[]}).args);
+ const status=calls.filter(args=>args.includes("status"));
+ expect(status).toHaveLength(1);
+ const policies=calls.slice(0,calls.indexOf(status[0]!));
+ expect(policies).toEqual(expect.arrayContaining([
+  expect.arrayContaining(["config","--get-regexp","^filter\\."]),
+  expect.arrayContaining(["config","--get-regexp","^(extensions\\.partialclone|remote\\..*\\.promisor)$"]),
+  expect.arrayContaining(["ls-files","--stage"]),
+  expect.arrayContaining(["ls-tree","-r","HEAD"]),
+ ]));
+}));
+
 function physicalTree(root:string):unknown{return Object.fromEntries(readdirSync(root).sort().map(name=>{const path=join(root,name),stat=lstatSync(path);return [name,{mode:stat.mode,device:stat.dev,inode:stat.ino,size:stat.size,data:stat.isSymbolicLink()?readlinkSync(path):stat.isDirectory()?physicalTree(path):createHash("sha256").update(readFileSync(path)).digest("hex")}];}));}
 it.each(["missing-field","extra-field","invalid-parent"])("native snapshot commit malformed complete %s cannot classify observed",fault=>using(async f=>{mutate(f);const input=await f.prepare();await f.service.commitSnapshot(input);const row=f.db.handle.prepare("SELECT id,document_json FROM entities WHERE kind='native-snapshot-commit'").get() as {id:string;document_json:string};const receipt=JSON.parse(row.document_json);if(fault==="invalid-parent")receipt.outcome.observation.parents=[];else{const fact=f.db.handle.prepare("SELECT id,document_json FROM entities WHERE kind='local-git-command' LIMIT 1").get() as {id:string;document_json:string};const doc=JSON.parse(fact.document_json);if(fault==="missing-field")delete doc.observedAt;else doc.extra=true;f.db.saveEntity("local-git-command",fact.id,doc);}f.db.saveEntity("native-snapshot-commit",row.id,receipt);const restarted=new LocalGitDelivery(f.db,f.processes,f.manager);expect(restarted.snapshotCommitOutcome(input)).toBe("unknown");await expect(restarted.commitSnapshot(input)).rejects.toMatchObject({code:"SNAPSHOT_COMMIT_OUTCOME_UNKNOWN"});expect(f.commands).toHaveLength(2);}));
 it.each(["shape","null","malformed"])("native snapshot commit orphan unscopable command %s remains barrier",shape=>using(async f=>{mutate(f);const input=await f.prepare();f.db.saveEntity("local-git-command","orphan",{});f.db.handle.prepare("UPDATE entities SET document_json=? WHERE kind='local-git-command' AND id='orphan'").run(shape==="shape"?"{}":shape==="null"?"null":"{");await expect(f.service.commitSnapshot(input)).rejects.toMatchObject({code:"SNAPSHOT_COMMIT_OUTCOME_UNKNOWN"});expect(f.commands).toEqual([]);}));

@@ -1,7 +1,7 @@
 import {GitContextError,readGitWorktreeContext,sameGitWorktreeContext,type GitWorktreeContext} from "./git-context.js";
 import {constants} from "node:fs";
 import {childExecutionEnvironment} from "@dispatcher/shared";
-import {gitInspectionEnvironment,gitUrlRewriteConfigured,readWorkspaceStatus} from "./git-inspection.js";
+import {assertWorkspaceStatusPolicy,gitInspectionEnvironment,gitUrlRewriteConfigured,readWorkspaceStatus} from "./git-inspection.js";
 import {createHash,randomUUID} from "node:crypto";
 import {isGitDeliveryTarget,type GitDeliveryTarget} from "@dispatcher/domain";
 import { execFile, type ExecFileOptions } from "node:child_process";
@@ -358,7 +358,7 @@ export class WorkspaceManager {
     const captured=Object.freeze({...environment}),query=this.snapshotQuery(workspace,captured),scalar=async(args:string[])=>(await query(args)).replace(/\n$/,"");
     const contextRead=async()=>{try{return await readGitWorktreeContext(workspace.path,scalar);}catch(error){if(error instanceof GitContextError)throw this.snapshotUnavailable();throw error;}};
     const context=await contextRead();
-    try{await readWorkspaceStatus(workspace.path,10_000,query);}catch(error){if(error instanceof WorkspacePolicyError)throw error;if(error instanceof Error&&["UNTRUSTED_GIT_FILTER_CONFIG","UNQUALIFIED_GIT_PARTIAL_CLONE","UNQUALIFIED_GIT_SUBMODULE"].includes(error.message))throw new WorkspacePolicyError("SNAPSHOT_COMMIT_ENVIRONMENT_UNAVAILABLE","Git policy does not qualify this environment");throw this.snapshotUnavailable();}
+    try{await assertWorkspaceStatusPolicy(query);}catch(error){if(error instanceof WorkspacePolicyError)throw error;if(error instanceof Error&&["UNTRUSTED_GIT_FILTER_CONFIG","UNQUALIFIED_GIT_PARTIAL_CLONE","UNQUALIFIED_GIT_SUBMODULE"].includes(error.message))throw new WorkspacePolicyError("SNAPSHOT_COMMIT_ENVIRONMENT_UNAVAILABLE","Git policy does not qualify this environment");throw this.snapshotUnavailable();}
     const head=await scalar(["rev-parse","--verify","HEAD"]);if(!sha(head))throw this.snapshotUnavailable();
     const tree=await scalar(["rev-parse","--verify",`${head}^{tree}`]),body=await query(["cat-file","commit",head]),bytes=Buffer.from(body,"utf8");
     // Revision walks honor grafts/shallow ancestry. Qualify the actual commit object,

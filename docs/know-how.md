@@ -34,6 +34,9 @@
 
 ## Native snapshot Git delivery
 
+- Check Git filters, partial clones and gitlinks before the delivery status
+  scan. Orphan inspection includes ignored entries because they affect safe
+  cleanup. The delivery observation reads the ordinary status once.
 - Strict push target reads and owned commands must use the same environment
   captured before authority callbacks. The strict owner already requires a
   registered WorkspaceHandle; do not restore it through later ambient Git
