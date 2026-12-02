@@ -12,14 +12,14 @@ import {OpenCodeExecutionRuntime} from "./opencode-runtime.js";
 import {DevinExecutionRuntime,assertDevinRuntimeSettings} from "./devin-runtime.js";
 import {CopilotExecutionRuntime,assertCopilotRuntimeSettings} from "./copilot-runtime.js";
 import {PiExecutionRuntime} from "./pi-runtime.js";
-import {NativeHistoryService,NativeHistoryError} from "./native-history.js";
+import {NativeHistoryService,NativeHistoryError,type NativeHistorySource} from "./native-history.js";
 import {nativeSessionView} from "./native-session-view.js";
 import {NativeSessionRetention} from "./native-session-retention.js";
 import {isGuardedControllerStart,isReadableManagedCodexRun,isReadableManagedOpenCodeRun,isReadableManagedPiRun,isReadableManagedDevinRun,isReadableManagedCopilotRun} from "./start-recovery.js";
 import {parseNativeModelDefaultReview,qualifyNativeModelDefault,readNativeModelDefaultEvidence} from "./model-defaults.js";
 import {isExecutionContextRef,nativeBindingKey,normalizeNativeBinding,type NativeDriftPolicy,type NativeBinding,type InteractionCapabilities,type NativeResponse,type RunGitDelivery,type ScmDeliverySelection,type MutationFence,type ExecutionContextRef,type NativeControlView,type NativeObservation,type Session,type NativeModelInvocation,type NativeTurnCompletion} from "@dispatcher/domain";
 import {NativeInteractions,InteractionGuardError,type ControllerInteractionOperation,type InteractionPrincipal} from "./native-interactions.js";
-import {AdapterAdmissionError,readInteractionCapabilities,assertAdapterWriteAdmission,type AdapterStartOutcome} from "@dispatcher/adapters";
+import {AdapterAdmissionError,readInteractionCapabilities,assertAdapterWriteAdmission,readOpenCodeStoredHistory,type AdapterStartOutcome,type OpenCodeStoredHistoryReceipt} from "@dispatcher/adapters";
 import { resolveProfileExecutionContext } from "./execution-context.js";
 import { ProfileProbeService } from "./profile-probes.js";
 import { CredentialContext } from "./credential-context.js";
@@ -1012,14 +1012,45 @@ export class ControllerService {
 
   private nativeHistoryService(expectedRun:Run):NativeHistoryService {
     const captured=structuredClone(expectedRun);
+    let retained: {runtime:OpenCodeExecutionRuntime;receipt:OpenCodeStoredHistoryReceipt;source:NativeHistorySource}|undefined;
     return new NativeHistoryService(this.database,binding=>{
       if(this.stopping)return undefined;
-      try{const port=this.nativePort(binding),handle=port?.readHandle?.(structuredClone(binding));return port&&handle&&isDeepStrictEqual(handle.binding,binding)?{binding,scopeFingerprint:handle.scopeFingerprint,port}:undefined;}catch{return undefined;}
+      try {
+        const port=this.nativePort(binding),handle=port?.readHandle?.(structuredClone(binding));
+        if(port&&handle&&isDeepStrictEqual(handle.binding,binding))return {binding,scopeFingerprint:handle.scopeFingerprint,port};
+        const qualified=this.retainedOpenCodeHistory(captured,binding);
+        if(!qualified)return;
+        const {runtime,receipt,storage,verifiedAt}=qualified;
+        if(retained?.runtime===runtime&&isDeepStrictEqual(retained.receipt,receipt)&&isDeepStrictEqual(retained.source.binding,binding))return retained.source;
+        const source:NativeHistorySource={binding,scopeFingerprint:receipt.fingerprint,port:{
+          capabilities:()=>({historyRead:{version:1,support:"supported",level:"runtime-verified",scopeFingerprint:receipt.fingerprint,evidenceRef:receipt.rangeFingerprint,verifiedAt}}),
+          history:(selected,request,context)=>{
+            if(context?.signal?.aborted||!isDeepStrictEqual(selected,binding))throw new NativeHistoryError("NATIVE_HISTORY_SCOPE_CHANGED");
+            return Promise.resolve(readOpenCodeStoredHistory(storage,receipt,request));
+          },
+        }};
+        retained={runtime,receipt,source};
+        return source;
+      } catch { return undefined; }
     },(principal,scope)=>{
       const run=this.database.getEntity<JsonValue>("run",scope.runId) as unknown as Run|undefined;
       if(!run||run.id!==captured.id||run.sessionId!==captured.sessionId||run.taskId!==captured.taskId||run.profileId!==captured.profileId||run.providerId!==captured.providerId||run.runnerId!==captured.runnerId||run.generation!==captured.generation||run.attempt!==captured.attempt||run.leaseId!==captured.leaseId||run.worktree!==captured.worktree||!isDeepStrictEqual(run.executionRef,captured.executionRef)||!isDeepStrictEqual(run.executionSelection,captured.executionSelection))return false;
       return this.nativeInteractions.authorizeInteraction(principal,"history",this.nativeInteractions.fenceFor(run,"history-read")).allowed;
     });
+  }
+
+  private retainedOpenCodeHistory(run:Run,binding:NativeBinding) {
+    if(binding.backendId!=="opencode-server-v2"||!run.worktree||!isReadableManagedOpenCodeRun(this.database,run))return;
+    const runtime=this.opencodeRuntimes.get(run.profileId);
+    const owner=runtime&&this.nativeRuntimeAdapters.get(runtime);
+    if(!runtime||!owner||this.agentAdapters.get(run.profileId)!==owner)return;
+    const receipt=this.database.getEntity<JsonValue>("opencode-history-receipt",run.id) as unknown as OpenCodeStoredHistoryReceipt|undefined;
+    if(!receipt||receipt.version!==1||receipt.nativeSessionId!==binding.nativeSessionId)return;
+    const adapter=this.database.getEntity<JsonValue>("adapter-session",run.sessionId) as unknown as AdapterSession|undefined;
+    const turn=adapter?.nativeInvocationId&&this.database.getEntity<JsonValue>("native-turn-observation",`${run.sessionId}:${adapter.nativeInvocationId}`) as unknown as TurnObservation|undefined;
+    if(!turn||!["completed","failed"].includes(turn.state)||turn.source!=="native"||turn.nativeMessageId!==receipt.nativeMessageId||turn.nativeTurnId!==receipt.nativeTurnId)return;
+    const storage=runtime.historyStorage(run.worktree);
+    if(storage?.fingerprint===receipt.fingerprint)return {runtime,receipt,storage,verifiedAt:turn.observedAt};
   }
 
   private async refreshNativeObservation(run:Run,principal:InteractionPrincipal):Promise<void> {
@@ -1614,7 +1645,11 @@ export class ControllerService {
         opencodeRuntime=new OpenCodeExecutionRuntime({profile:{id:profile.id,alias:profile.alias,executable:stringSetting(profile.settings?.executable)!,...(stringSetting(profile.settings?.model)?{model:stringSetting(profile.settings?.model)!}:{}),approveTools:false},runnerId:profile.runnerId,assertInput:input=>{
           if(!opencodeRuntime||this.opencodeRuntimes.get(profile.id)!==opencodeRuntime||this.nativeRuntimeAdapters.get(opencodeRuntime)!==this.agentAdapters.get(profile.id))throw new InteractionGuardError("EXECUTION_CONTEXT_DRIFT");
           this.assertManagedOpenCodeInput(profile.id,input);
-        },bindingFor:id=>this.persistedNativeBinding(profile.id,id),...(this.options.opencodeExecutionFactory?{factory:this.options.opencodeExecutionFactory}:{})});
+        },bindingFor:id=>this.persistedNativeBinding(profile.id,id),saveHistoryReceipt:(runId,receipt)=>{
+          if(!this.stopping&&opencodeRuntime&&this.opencodeRuntimes.get(profile.id)===opencodeRuntime&&this.nativeRuntimeAdapters.get(opencodeRuntime)===this.agentAdapters.get(profile.id)){
+            this.database.saveEntity("opencode-history-receipt",runId,json(receipt));
+          }
+        },...(this.options.opencodeExecutionFactory?{factory:this.options.opencodeExecutionFactory}:{})});
         this.opencodeRuntimes.set(profile.id,opencodeRuntime);
       }
       if(profile.nativeInteraction?.backendId==="devin-local-acp"){
@@ -5810,7 +5845,7 @@ export class ControllerService {
       const nativeSession = nativeSessionView(this.database, run, capabilities, this.now());
       const historyRead = nativeSession.capabilities.find(capability => capability.name === "historyRead");
       if (nativeSession.identity === "bound" && nativeSession.control && historyRead?.support === "unknown"
-        && capabilities?.historyRead?.support === "supported"
+        && (capabilities?.historyRead?.support === "supported" || run.providerId === "opencode")
         && this.nativeHistoryService(run).hasQualifiedSource({...this.principalFor(request),profileId:run.profileId}, run.sessionId)) {
         historyRead.support = "supported";
         historyRead.level = "runtime-verified";

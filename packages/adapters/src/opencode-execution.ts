@@ -9,7 +9,7 @@ import type {LocalRuntimeDisconnect} from "./interaction-contracts.js";
 import {OpenCodeV2OwnedServer,type OpenCodeV2OwnedScope} from "./opencode-owned-server.js";
 import {OpenCodeV2Error,type OpenCodeV2InteractionPort,type OpenCodeV2Model} from "./opencode-server.js";
 
-type Host=Pick<OpenCodeV2OwnedServer,"ready"|"disconnectLocal">;
+type Host=Pick<OpenCodeV2OwnedServer,"ready"|"disconnectLocal"> & Partial<Pick<OpenCodeV2OwnedServer,"storedHistoryReceipt">>;
 export interface OpenCodeV2ExecutionOptions {
  scope:OpenCodeV2OwnedScope;executionRef:ExecutionContextRef;
  hostFactory?:(scope:OpenCodeV2OwnedScope)=>Host|Promise<Host>;
@@ -53,6 +53,9 @@ export class OpenCodeV2ExecutionBackend implements CliAgentBackend {
   try{this.assertWorkspace();this.port.readHandle(binding);return this.port;}catch{return;}
  }
  get interaction():OpenCodeV2InteractionPort|undefined {return this.binding?this.source(this.binding):undefined;}
+ storedHistoryReceipt(binding:NativeBinding,fact:NativeTurnFact) {
+  if(this.source(binding)) return this.host?.storedHistoryReceipt?.(binding,fact);
+ }
  hasActiveOperations():boolean {return this.operations.size>0||this.callbacks.size>0;}
  private track<T>(work:Promise<T>,set=this.operations):Promise<T>{set.add(work);void work.finally(()=>set.delete(work)).catch(()=>undefined);return work;}
  private guard(input:CliStartInput,phase:"start"|"observation"="start"):void {

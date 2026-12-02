@@ -13,6 +13,7 @@ import {ControllerService} from "../src/service.js";
 import {OpenCodeExecutionRuntime} from "../src/opencode-runtime.js";
 import {EncryptedLocalSecretStore} from "@dispatcher/config";
 import {normalizeOpenCodeCatalog} from "../../../packages/adapters/src/opencode-catalog.js";
+import {attestOpenCodeStoredHistory, captureOpenCodeHistoryStorage, type OpenCodeHistoryStorageScope} from "../../../packages/adapters/src/opencode-store.js";
 import {admitRhizaNative} from "./fixtures/rhiza-native-admission.js";
 import {assertRhizaUnknownRestart} from "./fixtures/rhiza-native-restart.js";
 import {clientHeaders} from "./fixtures/rhiza-service.js";
@@ -172,6 +173,76 @@ it.each(["QUEUED","RUNNING"] as const)("recovers a consistent %s OpenCode execut
   const advance=await restored.app.inject({method:"POST",url:`/api/runs/${run.id}/advance`,headers});expect(advance.statusCode).toBe(409);
   expect(f.factory).toHaveBeenCalledOnce();expect(f.ports[0]!.requests).toEqual(requests);expect(f.ports[0]!.disconnect).toHaveBeenCalledOnce();
  }finally{await restored.stop();}
+});
+it("reads only the qualified original OpenCode turn after Controller restart", async () => {
+ const finish = Promise.withResolvers<void>();
+ let scope: OpenCodeHistoryStorageScope | undefined;
+ const f = await fixture({
+  reportedUsage: true,
+  turnReadGate: () => finish.promise,
+  acquire: host => ({ ...host, storedHistoryReceipt: (_binding: unknown, fact: Parameters<typeof attestOpenCodeStoredHistory>[1]) =>
+   scope && attestOpenCodeStoredHistory(scope, fact) }),
+ });
+ const run = await f.create("restart-history");
+ const path = join(f.root, "native-account.sqlite");
+ const headers = { authorization: "Bearer fixture-owner" };
+ try {
+  const session = await f.start(run);
+  const nativeSessionId = session.providerSessionId!;
+  const disk = new DatabaseSync(path);
+  try {
+   disk.exec(`CREATE TABLE account_state(id TEXT,active_account_id TEXT,active_org_id TEXT);
+    CREATE TABLE account(id TEXT,url TEXT);
+    CREATE TABLE credential(id TEXT,integration_id TEXT,connector_id TEXT,method_id TEXT,active INTEGER,time_updated INTEGER);
+    CREATE TABLE control_account(email TEXT,url TEXT,active INTEGER,time_updated INTEGER);
+    CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT,project_id TEXT,version TEXT,parent_id TEXT,fork_session_id TEXT);
+    CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,data TEXT);`);
+   disk.prepare("INSERT INTO session_v2 VALUES (?,?,?,?,NULL,NULL)").run(nativeSessionId,run.worktree!,"project","2.2.0");
+   const insert = disk.prepare("INSERT INTO session_message VALUES (?,?,?,?,?,?)");
+   insert.run("msg_receipt",nativeSessionId,"user",1,1,JSON.stringify({text:"fixture"}));
+   insert.run("msg_answer",nativeSessionId,"assistant",2,2,JSON.stringify({content:[{type:"text",text:"Original reply"}]}));
+   insert.run("msg_done",nativeSessionId,"idle",7,3,JSON.stringify({outcome:"succeeded"}));
+   insert.run("msg_later",nativeSessionId,"user",8,4,JSON.stringify({text:"Outside the recorded range"}));
+  } finally { disk.close(); }
+  vi.stubEnv("OPENCODE_DB",path);
+  scope = captureOpenCodeHistoryStorage(process.env,run.worktree!,f.executable);
+  expect(scope).toBeDefined();
+  finish.resolve();
+  await expect(registry(f.service).get("p")!.result(session.id)).resolves.toMatchObject({state:"COMPLETED"});
+  expect(f.service.database.getEntity("opencode-history-receipt",run.id)).toMatchObject({nativeSessionId,nativeMessageId:"msg_receipt",nativeTurnId:"msg_done"});
+  await f.service.stop();
+  f.holder.manualClose = true;
+
+  const restored = new ControllerService({dataDirectory:join(f.root,"data"),ownerToken:"fixture-owner",withRunner:true,
+   opencodeExecutionFactory:f.factory,backgroundWorker:{enabled:false}});
+  try {
+   await restored.start({listen:false});
+   const url = `/api/runs/${run.id}`;
+   const detail = await restored.app.inject({url,headers});
+   expect(detail.json().nativeSession).toMatchObject({mutationAvailable:false,capabilities:expect.arrayContaining([
+    expect.objectContaining({name:"historyRead",support:"supported"}),
+   ])});
+   const first = await restored.app.inject({url:`${url}/history?limit=2`,headers});
+   expect(first.statusCode,first.body).toBe(200);
+   const page = first.json().page;
+   expect(page).toMatchObject({nativeSessionId,range:"retained-range",entries:[
+    {id:"msg_receipt",kind:"user"},{id:"msg_answer",kind:"assistant",text:"Original reply"},
+   ],nextCursor:expect.any(String)});
+   const next = await restored.app.inject({url:`${url}/history?cursor=${encodeURIComponent(page.nextCursor)}`,headers});
+   expect(next.json().page.entries).toMatchObject([{id:"msg_done"}]);
+   expect(next.json().page).not.toHaveProperty("nextCursor");
+   expect(f.factory).toHaveBeenCalledOnce();
+
+   const changed = new DatabaseSync(path);
+   try { changed.exec("INSERT INTO account_state VALUES ('local','changed',NULL)"); }
+   finally { changed.close(); }
+   const refused = await restored.app.inject({url:`${url}/history`,headers});
+   expect(refused.json().page).toMatchObject({state:"unsupported",entries:[]});
+  } finally { await restored.stop(); }
+ } finally {
+  finish.resolve();
+  vi.unstubAllEnvs();
+ }
 });
 it("persists original OpenCode turn usage with background collection disabled and reads it after restart",async()=>{
  const finish=Promise.withResolvers<void>(),stale=Promise.withResolvers<Record<string,unknown>>();

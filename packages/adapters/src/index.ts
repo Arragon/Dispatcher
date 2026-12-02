@@ -28,6 +28,7 @@ export * from "./opencode-server.js";
 
 export * from "./opencode-owned-server.js";
 export * from "./opencode-execution.js";
+export { captureOpenCodeHistoryStorage, readOpenCodeStoredHistory, type OpenCodeHistoryStorageScope, type OpenCodeStoredHistoryReceipt } from "./opencode-store.js";
 
 export {freezeExecutionSelection} from "./execution-selection.js";
 

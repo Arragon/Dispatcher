@@ -1666,6 +1666,14 @@ accepted message and a matching durable terminal from the managed session.
 That qualification is scoped to the one live binding and expires on disconnect.
 It grants no native write or writer-release capability.
 
+For an owned OpenCode 2.2.0 turn, Controller can retain a read receipt after
+the accepted user and terminal message IDs match the original account database
+and managed worktree. After restart, the history endpoint can page through
+that recorded interval on a read-only SQLite connection. It rechecks the
+physical store, account metadata, executable, worktree and canonical Run.
+Only the receipt enters Controller storage. The retained reader has history
+access alone and runs without a native server.
+
 The preserved native reader requests50 entries by default, caps pages at100,
 retains actual native cursors/order and distinguishes deleted/unreachable,
 summary-only, gaps and partial ranges. Each entry/page/serialized response is

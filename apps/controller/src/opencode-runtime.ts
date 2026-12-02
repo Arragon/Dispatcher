@@ -3,7 +3,7 @@ import {accessSync,constants,realpathSync,statSync} from "node:fs";
 import {access} from "node:fs/promises";
 import {isAbsolute} from "node:path";
 import {isDeepStrictEqual} from "node:util";
-import {AdapterContractError,AdapterStartError,assertAdapterWriteAdmission,freezeExecutionSelection,OpenCodeV2ExecutionBackend,OpenCodeV2OwnedServer,type CliAgentBackend,type CliAgentProfile,type CliStartInput,type CliTurn,type CliTurnResult,type NativeInteractionPort,type OpenCodeV2OwnedScope} from "@dispatcher/adapters";
+import {AdapterContractError,AdapterStartError,assertAdapterWriteAdmission,captureOpenCodeHistoryStorage,freezeExecutionSelection,OpenCodeV2ExecutionBackend,OpenCodeV2OwnedServer,type CliAgentBackend,type CliAgentProfile,type CliStartInput,type CliTurn,type CliTurnResult,type NativeInteractionPort,type OpenCodeHistoryStorageScope,type OpenCodeStoredHistoryReceipt,type OpenCodeV2OwnedScope} from "@dispatcher/adapters";
 import {isExecutionContextRef,validateExecutionBinding,type ExecutionContextRef,type ExecutionSelection,type NativeBinding,type NativeTurnFact} from "@dispatcher/domain";
 import {NativeRuntimeHosts,type RuntimeHandle,type RuntimeLocalDisconnectResult} from "@dispatcher/runner";
 
@@ -23,6 +23,7 @@ interface ExecutionHost {
 }
 interface RuntimeOptions {
  profile:CliAgentProfile;runnerId:string;assertInput:(input:CliStartInput)=>void;bindingFor:(nativeSessionId:string)=>NativeBinding|undefined;
+ saveHistoryReceipt?:(runId:string,receipt:OpenCodeStoredHistoryReceipt)=>void;
  /** Trusted injection: custom backends must enforce the same actual-spawn guard. */
  factory?:(scope:OpenCodeV2OwnedScope,reference:ExecutionContextRef)=>OpenCodeV2ExecutionBackend;
 }
@@ -61,9 +62,9 @@ export class OpenCodeExecutionRuntime implements CliAgentBackend {
  private readonly abort=new AbortController();
  private closed=false;private cleanup?:Promise<RuntimeLocalDisconnectResult[]>;private receipts?:RuntimeLocalDisconnectResult[];
  constructor(options:RuntimeOptions){
-  try{const profile=structuredClone(options.profile),runnerId=options.runnerId,assertInput=options.assertInput,bindingFor=options.bindingFor,factory=options.factory;
+  try{const profile=structuredClone(options.profile),runnerId=options.runnerId,assertInput=options.assertInput,bindingFor=options.bindingFor,factory=options.factory,saveHistoryReceipt=options.saveHistoryReceipt;
    if(!identifier(profile.id)||!identifier(runnerId)||typeof assertInput!=="function"||typeof bindingFor!=="function")fail();
-   this.executable=executable(profile.executable);this.options=Object.freeze({profile,runnerId,assertInput:assertInput.bind(options),bindingFor:bindingFor.bind(options),...(factory?{factory:factory.bind(options)}:{})});
+   this.executable=executable(profile.executable);this.options=Object.freeze({profile,runnerId,assertInput:assertInput.bind(options),bindingFor:bindingFor.bind(options),...(factory?{factory:factory.bind(options)}:{}),...(saveHistoryReceipt?{saveHistoryReceipt:saveHistoryReceipt.bind(options)}:{})});
   }catch{throw new AdapterStartError("not-created","OPENCODE_SCOPE_CHANGED","OpenCode runtime requires an explicit executable and canonical owner");}
  }
  isClosed():boolean{return this.closed;}
@@ -82,6 +83,12 @@ export class OpenCodeExecutionRuntime implements CliAgentBackend {
   if(!isDeepStrictEqual(executable(this.executable.alias),this.executable)||!isDeepStrictEqual(directory(workspacePath),workspace))fail();
  }
  private open():void {if(this.closed)fail("OPENCODE_LOCAL_CONNECTION_CLOSED");}
+ historyStorage(workspacePath:string):OpenCodeHistoryStorageScope|undefined {
+  try {
+   this.open();
+   if(isDeepStrictEqual(executable(this.executable.alias),this.executable)) return captureOpenCodeHistoryStorage(process.env,workspacePath,this.executable.path);
+  } catch { /* An unavailable or replaced local source cannot qualify a retained read. */ }
+ }
  private validate(input:CliStartInput,workspace:DirectoryIdentity):void {
   this.open();const ref=input.executionRef,native=input.nativeInput;
   try{
@@ -148,6 +155,13 @@ export class OpenCodeExecutionRuntime implements CliAgentBackend {
     const fact:NativeTurnFact=structuredClone(originalFact),usage=structuredClone(originalUsage);
     if(!captured.binding||fact.nativeSessionId!==captured.binding.nativeSessionId)fail("OPENCODE_BINDING_SCOPE_CHANGED");
     await bridge(captured.binding,()=>usage?input.onNativeEvent!(fact,usage):input.onNativeEvent!(fact));
+    if(this.options.saveHistoryReceipt&&["completed","failed"].includes(fact.state)) {
+     try {
+      this.registered(captured);
+      const receipt=captured.backend.storedHistoryReceipt(captured.binding,fact);
+      if(receipt) this.options.saveHistoryReceipt(input.nativeInput!.runId,receipt);
+     } catch { /* A failure to retain read authority cannot change the accepted terminal fact. */ }
+    }
    }});
   })().catch(async error=>{
    const failure=error instanceof AdapterStartError?error:new AdapterStartError(invoked?"unknown":"not-created","OPENCODE_RUNTIME_ADMISSION_FAILED","OpenCode runtime admission requires reconciliation");

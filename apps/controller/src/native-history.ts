@@ -1,13 +1,13 @@
 import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import type { AdapterSession, NativeInteractionPort } from "@dispatcher/adapters";
-import { assessInteractionCapability, normalizeNativeBinding, type HistoryPage, type HistoryRequest, type NativeBinding, type NativeHistoryEntry, type Run, type Session } from "@dispatcher/domain";
+import { assessInteractionCapability, normalizeNativeBinding, type HistoryPage, type HistoryRequest, type InteractionCapabilities, type NativeBinding, type NativeHistoryEntry, type Run, type Session } from "@dispatcher/domain";
 import { redactValue, redactNativeText, redactNativePayload } from "@dispatcher/observability";
 import { InteractionStore, type DispatcherDatabase, type JsonValue } from "@dispatcher/persistence";
 import type { InteractionPrincipal } from "./native-interactions.js";
 
 export interface NativeHistoryScope {sessionId:string;runId:string;taskId:string;projectId:string;profileId:string}
-export interface NativeHistorySource {binding:NativeBinding;scopeFingerprint:string;port:Pick<NativeInteractionPort,"capabilities"|"history">}
+export interface NativeHistorySource {binding:NativeBinding;scopeFingerprint:string;port:Pick<NativeInteractionPort,"history">&{capabilities():Pick<InteractionCapabilities,"historyRead">}}
 export class NativeHistoryError extends Error {constructor(readonly code:string){super(code);this.name="NativeHistoryError";}}
 const validId=(value:unknown):value is string=>typeof value==="string"&&value.length>0&&value.length<=512&&Array.from(value).every(c=>c.charCodeAt(0)>=32);
 const MAX_RESPONSE_BYTES=262_144;const MAX_ENTRY_BYTES=16_384;const MAX_PAGE_TEXT_BYTES=65_536;

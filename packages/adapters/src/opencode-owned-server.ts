@@ -10,6 +10,8 @@ import {OpenCodeV2Error,OpenCodeV2HttpTransport,OpenCodeV2InteractionPort,isOpen
 import {OwnedProcessGroup} from "./owned-process.js";
 import {readOwnedNativeVersion} from "./native-version-probe.js";
 import {childExecutionEnvironment} from "@dispatcher/shared";
+import {assessInteractionCapability, type NativeBinding, type NativeTurnFact} from "@dispatcher/domain";
+import {attestOpenCodeStoredHistory, captureOpenCodeHistoryStorage, type OpenCodeHistoryStorageScope, type OpenCodeStoredHistoryReceipt} from "./opencode-store.js";
 
 export type OpenCodeV2OwnedScope=Omit<OpenCodeV2Scope,"server">&{executable:string};
 interface DirectoryIdentity {path:string;dev:bigint;ino:bigint}
@@ -24,6 +26,7 @@ export class OpenCodeV2OwnedServer implements OpenCodeV2Transport {
  private readonly beforeSpawn:(()=>void)|undefined;
  private readonly workspace:DirectoryIdentity;
  private readonly environment:NodeJS.ProcessEnv;
+ private historyStorage?:OpenCodeHistoryStorageScope;
  private temporary?:DirectoryIdentity;
  private readonly opening:Promise<OpenCodeV2InteractionPort>;
  private port?:OpenCodeV2InteractionPort;
@@ -47,6 +50,19 @@ export class OpenCodeV2OwnedServer implements OpenCodeV2Transport {
   void this.opening.catch(()=>undefined);
  }
  ready():Promise<OpenCodeV2InteractionPort>{return this.opening;}
+ storedHistoryReceipt(binding:NativeBinding, fact:NativeTurnFact):OpenCodeStoredHistoryReceipt|undefined {
+  const saved=this.historyStorage,port=this.port;
+  if(!saved||!port||this.closed||fact.nativeSessionId!==binding.nativeSessionId) return;
+  try {
+   this.assertOpen();
+   const handle=port.readHandle(binding), capability=port.capabilities().historyRead;
+   if(!isDeepStrictEqual(handle.binding,binding)||!assessInteractionCapability(capability,handle.scopeFingerprint,"runtime-verified").supported) return;
+   const current=()=>captureOpenCodeHistoryStorage(this.environment,this.workspace.path,this.scope.executable);
+   if(!isDeepStrictEqual(current(),saved)) return;
+   const receipt=attestOpenCodeStoredHistory(saved,fact);
+   if(receipt&&isDeepStrictEqual(current(),saved)) return receipt;
+  } catch { /* The live port remains authoritative even if retained history cannot be qualified. */ }
+ }
  private assertScope():void {
   if(!isDeepStrictEqual(directory(this.scope.workspacePath),this.workspace)||this.temporary&&!isDeepStrictEqual(directory(this.temporary.path),this.temporary))throw new OpenCodeV2Error("OPENCODE_SCOPE_CHANGED");
  }
@@ -63,6 +79,10 @@ export class OpenCodeV2OwnedServer implements OpenCodeV2Transport {
   delete env.OPENCODE_SERVER_PASSWORD;delete env.OPENCODE_PTY_HANDOFF;
   const ownsGroup=process.platform!=="win32";
   this.assertSpawnAdmission();
+  if(version==="2.2.0"&&this.scope.backendId==="opencode-server-v2") {
+   const historyStorage=captureOpenCodeHistoryStorage(this.environment,this.workspace.path,this.scope.executable);
+   if(historyStorage) this.historyStorage=historyStorage;
+  }
   const child=spawn(this.scope.executable,["serve","--stdio","--hostname","127.0.0.1","--port","0"],{cwd:this.workspace.path,env,shell:false,detached:ownsGroup,stdio:["pipe","pipe","pipe"]});
   this.streamsClosed=new Promise(resolve=>child.once("close",()=>resolve()));
   this.child=child;this.cancellation=new OwnedProcessGroup(child);

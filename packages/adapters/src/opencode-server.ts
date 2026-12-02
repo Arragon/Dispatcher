@@ -78,6 +78,40 @@ const record=(value:unknown):Record<string,unknown>=>{
 const text=(value:unknown,max=512):value is string=>typeof value==="string"&&value.length>0&&value.length<=max&&Array.from(value).every(character=>character.charCodeAt(0)>=32&&character.charCodeAt(0)!==127);
 const sessionId=(value:unknown):value is string=>text(value)&&/^ses[A-Za-z0-9_-]+$/.test(value);
 const messageId=(value:unknown):value is string=>text(value)&&/^msg_[A-Za-z0-9_-]+$/.test(value);
+export function projectOpenCodeHistoryEntries(messages: unknown[]): { entries: NativeHistoryEntry[]; gaps: string[] } {
+  const gaps: string[] = [], ids = new Set<string>();
+  const entries = messages.map((value): NativeHistoryEntry => {
+    const message = record(value), time = record(message.time);
+    if (!messageId(message.id) || ids.has(message.id) || !text(message.type) || typeof time.created !== "number" ||
+        !Number.isFinite(time.created) || !Number.isFinite(new Date(time.created).getTime())) throw new OpenCodeV2Error("OPENCODE_V2_SCHEMA_INVALID");
+    ids.add(message.id);
+    let kind: NativeHistoryEntry["kind"] = "other";
+    let content: string;
+    if (message.type === "user" && typeof message.text === "string") {
+      kind = "user";
+      content = message.text;
+      if (Array.isArray(message.files) && message.files.length) gaps.push("OPENCODE_HISTORY_CONTENT_UNSUPPORTED");
+    } else if (message.type === "assistant" && Array.isArray(message.content)) {
+      kind = "assistant";
+      const parts: string[] = [];
+      for (const item of message.content) {
+        const part = record(item);
+        if (["text", "reasoning"].includes(String(part.type)) && typeof part.text === "string") parts.push(part.text);
+        else gaps.push("OPENCODE_HISTORY_CONTENT_UNSUPPORTED");
+      }
+      content = parts.join("\n");
+    } else if (message.type === "idle" && ["succeeded", "failed", "interrupted"].includes(String(message.outcome))) {
+      content = `Native idle: ${String(message.outcome)}`;
+    } else {
+      content = `Native message: ${message.type}`;
+      gaps.push("OPENCODE_HISTORY_CONTENT_UNSUPPORTED");
+    }
+    const truncated = content.length > 16_384;
+    if (truncated) gaps.push("HISTORY_CONTENT_TRUNCATED");
+    return { id: message.id, kind, text: content.slice(0, 16_384), occurredAt: new Date(time.created).toISOString(), ...(truncated ? { truncated: true } : {}) };
+  });
+  return { entries, gaps };
+}
 const fingerprint=(value:unknown)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
 function model(value:unknown):OpenCodeV2Model {
   const r=record(value);if(!text(r.providerID)||!text(r.id)||r.variant!==undefined&&!text(r.variant))throw new OpenCodeV2Error("OPENCODE_V2_SCHEMA_INVALID");
@@ -299,19 +333,7 @@ export class OpenCodeV2InteractionPort implements NativeInteractionPort {
     await this.get(selected,signal);await this.handshake(signal);this.binding(selected);
     if(!Array.isArray(response.data)||response.data.length>input.limit)throw new OpenCodeV2Error("OPENCODE_V2_SCHEMA_INVALID");
     const cursor=record(response.cursor);if([cursor.previous,cursor.next].some(value=>value!==undefined&&value!==null&&!text(value,4096)))throw new OpenCodeV2Error("OPENCODE_V2_SCHEMA_INVALID");
-    const gaps:string[]=[];const ids=new Set<string>();
-    const entries=response.data.map((value):NativeHistoryEntry=>{
-      const r=record(value);const time=record(r.time);if(!messageId(r.id)||ids.has(r.id)||!text(r.type)||typeof time.created!=="number"||!Number.isFinite(time.created)||!Number.isFinite(new Date(time.created).getTime()))throw new OpenCodeV2Error("OPENCODE_V2_SCHEMA_INVALID");ids.add(r.id);
-      let kind:NativeHistoryEntry["kind"]="other";let content:string;
-      if(r.type==="user"&&typeof r.text==="string"){kind="user";content=r.text;if(Array.isArray(r.files)&&r.files.length)gaps.push("OPENCODE_HISTORY_CONTENT_UNSUPPORTED");}
-      else if(r.type==="assistant"&&Array.isArray(r.content)){
-        kind="assistant";const parts:string[]=[];
-        for(const item of r.content){const part=record(item);if(["text","reasoning"].includes(String(part.type))&&typeof part.text==="string")parts.push(part.text);else gaps.push("OPENCODE_HISTORY_CONTENT_UNSUPPORTED");}content=parts.join("\n");
-      }else if(r.type==="idle"&&["succeeded","failed","interrupted"].includes(String(r.outcome)))content=`Native idle: ${String(r.outcome)}`;
-      else {content=`Native message: ${r.type}`;gaps.push("OPENCODE_HISTORY_CONTENT_UNSUPPORTED");}
-      const truncated=content.length>16_384;if(truncated)gaps.push("HISTORY_CONTENT_TRUNCATED");
-      return {id:r.id,kind,text:content.slice(0,16_384),occurredAt:new Date(time.created).toISOString(),...(truncated?{truncated:true}:{})};
-    });
+    const {entries,gaps}=projectOpenCodeHistoryEntries(response.data);
     if(cursor.previous)gaps.push("OPENCODE_HISTORY_EARLIER_PAGE");if(cursor.next)gaps.push("HISTORY_MORE_PAGES");
     return {version:1,nativeSessionId:selected.nativeSessionId,entries,source:"opencode",state:"available",range:"native-history",completeness:gaps.length?"partial":"complete",...(typeof cursor.next==="string"?{nextCursor:cursor.next}:{}),...(gaps.length?{gaps:[...new Set(gaps)]}:{})};
   }

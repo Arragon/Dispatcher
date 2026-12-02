@@ -4,13 +4,12 @@ import { drainCatalogProcess } from "./catalog-process.js";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { isAbsolute } from "node:path";
 import type { AccountModelCatalog, ModelCatalogContext } from "@dispatcher/domain";
 import { AdapterContractError } from "./contracts.js";
 import type { CliAgentProfile } from "./ecosystem-cli.js";
 import { opencodeV2AccountCatalogVersions } from "./opencode-server.js";
+import { openCodeDatabasePath, readOpenCodeAccountBinding } from "./opencode-store.js";
 
 export type OpenCodeCatalogBackend = "opencode-cli-json" | "opencode-server-v2";
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -64,18 +63,6 @@ function directory(workspacePath: string): string {
   if (!s.isDirectory()) throw invalid();
   return digest({ path, dev: s.dev, ino: s.ino });
 }
-/** Read the qualified SQLite account metadata fields, excluding token and credential values. */
-function accountBinding(database: string): string {
-  const path = realpathSync(database), s = statSync(path);
-  if (!s.isFile()) throw invalid();
-  const db = new DatabaseSync(path, { readOnly: true });
-  try {
-    return digest({ path, dev: s.dev, ino: s.ino, state: db.prepare("SELECT id, active_account_id, active_org_id FROM account_state ORDER BY id").all(), accounts: db.prepare("SELECT id, url FROM account ORDER BY id").all(), credentials: db.prepare("SELECT id, integration_id, connector_id, method_id, active, time_updated FROM credential ORDER BY id").all(), control: db.prepare("SELECT email, url, active, time_updated FROM control_account ORDER BY email, url").all() });
-  } catch {
-    throw new AdapterContractError("NATIVE_VERSION_UNSUPPORTED", messages.NATIVE_VERSION_UNSUPPORTED);
-  } finally { db.close(); }
-}
-
 /** Own a fresh private read-only host and retain no usable result until owned cleanup and context revalidation. */
 export async function readOpenCodeCatalog(original: { profile: CliAgentProfile; executable: string | (() => Promise<string>); backendId?: string; context: ModelCatalogContext; workspacePath: string; reviewedRepositoryRoot?: string; signal?: AbortSignal }): Promise<AccountModelCatalog> {
   try {
@@ -87,18 +74,14 @@ export async function readOpenCodeCatalog(original: { profile: CliAgentProfile; 
     const cancelled = () => { if (signal?.aborted) throw new AdapterContractError("MODEL_CATALOG_CANCELLED", messages.MODEL_CATALOG_CANCELLED); };
     cancelled();
     // Capture ambient account/environment and physical scope before invoking caller code or suspending.
-    const env = childExecutionEnvironment(process.env);
-    const dataDirectory = join(env.XDG_DATA_HOME ?? join(homedir(), ".local", "share"), "opencode");
-    const databaseFile = env.OPENCODE_DB ?? "opencode.db";
-    if (!safeText(databaseFile, 4096) || databaseFile === ":memory:") throw invalid();
-    if (!isAbsolute(databaseFile) && !isAbsolute(dataDirectory)) throw invalid();
-    const database = resolve(dataDirectory, databaseFile);
-    const originalDirectory = directory(workspacePath), auth = accountBinding(database);
+    const env = childExecutionEnvironment(process.env), database = openCodeDatabasePath(env);
+    if (!database) throw invalid();
+    const originalDirectory = directory(workspacePath), auth = readOpenCodeAccountBinding(database);
     const reviewedDirectory = reviewedRepositoryRoot ? directory(reviewedRepositoryRoot) : originalDirectory;
     const assertContext = () => {
       cancelled();
       try {
-        if (directory(workspacePath) !== originalDirectory || reviewedRepositoryRoot && directory(reviewedRepositoryRoot) !== reviewedDirectory || accountBinding(database) !== auth) throw changed();
+        if (directory(workspacePath) !== originalDirectory || reviewedRepositoryRoot && directory(reviewedRepositoryRoot) !== reviewedDirectory || readOpenCodeAccountBinding(database) !== auth) throw changed();
       } catch { throw changed(); }
     };
     const resolved = resolveExecutable ? await resolveExecutable() : executableSource;
