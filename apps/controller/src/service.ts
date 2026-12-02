@@ -1931,11 +1931,13 @@ export class ControllerService {
       if(this.usageReadClosed)return;
       const adapter=this.agentAdapters.get(session.profileId!);if(!adapter?.usageObservations)return;
       try{
-        await adapter.status(session.id);
+        const observed=await adapter.status(session.id);
         if(this.usageReadClosed)return;
         const observations=await adapter.usageObservations(session.id),current=this.database.getEntity<JsonValue>("adapter-session",session.id) as unknown as BoundSession|undefined;
-        if(this.usageReadClosed||!current||current.profileId!==session.profileId||current.runId!==session.runId||current.turnId!==session.turnId||current.authority?.fingerprint!==session.authority?.fingerprint||this.canonicalSession(current)||this.sessionContextState(current)!=="current")return;
-        if(this.saveUsageObservations(observations,{profileId:session.profileId!,runId:session.runId,sessionId:session.id,standalone:true})&&["COMPLETED","CANCELLED","FAILED"].includes(current.state))this.database.saveEntity("standalone-usage-cursor",session.id,{turnId:current.turnId!});
+        if(this.usageReadClosed||!current||current.profileId!==session.profileId||current.runId!==session.runId||current.turnId!==session.turnId||current.providerSessionId!==observed.providerSessionId||current.authority?.fingerprint!==session.authority?.fingerprint||this.canonicalSession(current)||this.sessionContextState(current)!=="current")return;
+        const context:UsageContext={profileId:session.profileId!,runId:session.runId,sessionId:session.id,standalone:true,
+          ...(current.providerSessionId&&current.turnId?{nativeSessionId:current.providerSessionId,turnId:current.turnId}:{})};
+        if(this.saveUsageObservations(observations,context)&&["COMPLETED","CANCELLED","FAILED"].includes(current.state))this.database.saveEntity("standalone-usage-cursor",session.id,{turnId:current.turnId!});
       }catch(error){if(!this.usageReadClosed)this.database.saveEntity("usage-error",`session:${session.id}`,{profileId:session.profileId!,sessionId:session.id,status:"unknown",reasonCode:error instanceof UsageObservationError?error.code:"USAGE_UNAVAILABLE",observedAt:this.now().toISOString()});}
     });
   }
@@ -1949,23 +1951,31 @@ export class ControllerService {
     const profileIds=[...this.agentAdapters].filter(([,adapter])=>adapter.usage).map(([id])=>id);
     for(const value of this.database.listRunsMatching<JsonValue>([{profileIds}])){if(this.usageReads.size>=4)break;const run=value as unknown as Run;if(typeof run.sessionId==="string"&&!run.sessionId.startsWith("unstarted:"))this.kickRunUsage(run);}
   }
-  private usageSourceScope(run:Run,adapter:AgentAdapter):string|undefined {
-      try{
-        const current=this.database.getEntity<JsonValue>("run",run.id) as unknown as Run|undefined;
-        const session=this.database.getEntity<JsonValue>("adapter-session",run.sessionId) as unknown as AdapterSession|undefined;
-        if(this.agentAdapters.get(run.profileId)!==adapter||!current||!session||current.sessionId!==run.sessionId||current.profileId!==run.profileId||session.runId!==run.id||session.profileId!==run.profileId||current.generation!==run.generation||current.leaseId!==run.leaseId)return;
-        if(this.sessionContextState(session)!=="current")return;
-        const control=this.database.handle.prepare("SELECT epoch,revision,state FROM session_controls WHERE session_id=?").get(run.sessionId);
-        if(control&&control.state!=="AUTOMATED")return;
-        return contentHash({runId:current.id,generation:current.generation,leaseId:current.leaseId,sessionId:session.id,turnId:session.turnId,nativeInvocationId:session.nativeInvocationId,...(!session.turnId&&!session.nativeInvocationId?{episode:current.lastActivityAt}:{}),control,context:this.resolveProfileExecutionContext(run.profileId,undefined,"probe").fingerprint});
-      }catch{return;}
+  private runUsageSource(run:Run,adapter:AgentAdapter):{scopeKey:string;context:UsageContext}|undefined {
+    try{
+      const current=this.database.getEntity<JsonValue>("run",run.id) as unknown as Run|undefined;
+      const session=this.database.getEntity<JsonValue>("adapter-session",run.sessionId) as unknown as AdapterSession|undefined;
+      if(this.agentAdapters.get(run.profileId)!==adapter||!current||!session||current.sessionId!==run.sessionId||current.profileId!==run.profileId||session.runId!==run.id||session.profileId!==run.profileId||current.generation!==run.generation||current.attempt!==run.attempt||current.leaseId!==run.leaseId)return;
+      if(this.sessionContextState(session)!=="current")return;
+      const control=this.database.handle.prepare("SELECT epoch,revision,state FROM session_controls WHERE session_id=?").get(run.sessionId);
+      if(control&&control.state!=="AUTOMATED")return;
+      const scopeKey=contentHash({runId:current.id,generation:current.generation,leaseId:current.leaseId,sessionId:session.id,turnId:session.turnId,nativeInvocationId:session.nativeInvocationId,...(!session.turnId&&!session.nativeInvocationId?{episode:current.lastActivityAt}:{}),control,context:this.resolveProfileExecutionContext(run.profileId,undefined,"probe").fingerprint});
+      const context:UsageContext={profileId:run.profileId,runId:run.id,sessionId:session.id,generation:current.generation};
+      if(session.turnId&&current.providerSessionId&&session.providerSessionId===current.providerSessionId&&
+         session.execution?.generation===current.generation&&session.execution.attempt===current.attempt&&session.execution.leaseId===current.leaseId){
+        context.attempt=current.attempt;
+        context.nativeSessionId=current.providerSessionId;
+        context.turnId=session.turnId;
+      }
+      return {scopeKey,context};
+    }catch{return;}
   }
 
   private kickRunUsage(run:Run):void {
     if(this.usageReadClosed||this.usageReads.has(run.id)||this.usageReads.size>=4)return;
     const adapter=this.agentAdapters.get(run.profileId);if(!adapter?.usage)return;
-    const scope=()=>this.usageSourceScope(run,adapter);
-    const scopeKey=scope();if(!scopeKey)return;
+    const source=this.runUsageSource(run,adapter);if(!source)return;
+    const {scopeKey}=source;
     const previous=this.database.getEntity<JsonValue>("usage-read-state",run.id) as {scopeKey?:string;state?:string;readAttempts?:number;nextAttemptAt?:string;lastSuccessAt?:string;lastSuccessfulScopeKey?:string}|undefined;
     if(previous?.scopeKey===scopeKey&&(previous.state==="complete"||Date.parse(previous.nextAttemptAt??"")>this.now().getTime()))return;
     const readAttempts=previous?.scopeKey===scopeKey?(previous.readAttempts??0)+1:1;
@@ -1973,7 +1983,7 @@ export class ControllerService {
     this.database.saveEntity("usage-read-state",run.id,json({...record,state:"pending"}));
     const current=():boolean=>{
       if(this.usageReadClosed)return false;
-      if(scope()===scopeKey)return true;
+      if(isDeepStrictEqual(this.runUsageSource(run,adapter),source))return true;
       const pending=this.database.getEntity<JsonValue>("usage-read-state",run.id) as {scopeKey?:string}|undefined;
       if(pending?.scopeKey===scopeKey)this.database.saveEntity("usage-read-state",run.id,json({...record,state:"unknown",reasonCode:"USAGE_SOURCE_CHANGED",completedAt:this.now().toISOString()}));
       return false;
@@ -1984,7 +1994,7 @@ export class ControllerService {
         const usage=await adapter.usage!(run.sessionId);
         if(!current())return;
         this.recordProfileResource(run.profileId,run.sessionId,usage);
-        const complete=this.recordProfileUsage(run,usage);
+        const complete=this.recordProfileUsage(source.context,usage);
         // Keep the specific admission failure; a generic partial result must not hide an event conflict.
         if(!complete&&(this.database.getEntity("usage-error",run.id) as {status?:string}|undefined)?.status!=="unknown")this.database.saveEntity("usage-error",run.id,{runId:run.id,profileId:run.profileId,status:"unknown",reasonCode:Array.isArray(usage.observations)&&usage.observations.length?"USAGE_PARTIAL":"USAGE_NOT_REPORTED",observedAt:this.now().toISOString()});
         this.database.saveEntity("usage-read-state",run.id,json({...record,state:complete?"complete":"unknown",completedAt:this.now().toISOString(),...(complete?{lastSuccessAt:this.now().toISOString(),lastSuccessfulScopeKey:scopeKey}:{}),nextAttemptAt:new Date(this.now().getTime()+backoffDelayMs(readAttempts,1_000,5*60_000)).toISOString()}));
@@ -1998,14 +2008,13 @@ export class ControllerService {
     this.usageReads.set(run.id,{runId:run.id,profileId:run.profileId,promise});void promise.catch(error=>{if(!this.usageReadClosed)this.app.log.warn({error:redactValue(error),runId:run.id},"Usage persistence failed");});
   }
 
-  private recordProfileUsage(run:Readonly<Run>,usage:Record<string,unknown>):boolean {
-    // Both callers recheck this exact Run after the read; keep that context without scanning history.
-    const {profileId,sessionId}=run;
-    const recorded=usage.observations!==undefined?this.saveUsageObservations(usage.observations,{profileId,runId:run.id,sessionId,generation:run.generation}):false;
+  private recordProfileUsage(context:UsageContext,usage:Record<string,unknown>):boolean {
+    const hasObservations=usage.observations!==undefined;
+    const recorded=hasObservations&&this.saveUsageObservations(usage.observations,context);
     const reportedTokens = usage.tokens as { input?: unknown; output?: unknown; cachedInput?: unknown } | undefined;
-    if (reportedTokens && Number.isSafeInteger(reportedTokens.input) && Number.isSafeInteger(reportedTokens.output) && Number(reportedTokens.input) >= 0 && Number(reportedTokens.output) >= 0) {
+    if ((!hasObservations||recorded) && reportedTokens && Number.isSafeInteger(reportedTokens.input) && Number.isSafeInteger(reportedTokens.output) && Number(reportedTokens.input) >= 0 && Number(reportedTokens.output) >= 0) {
       const tokens = { input: Number(reportedTokens.input), output: Number(reportedTokens.output), ...(Number.isSafeInteger(reportedTokens.cachedInput) && Number(reportedTokens.cachedInput) >= 0 && Number(reportedTokens.cachedInput) <= Number(reportedTokens.input) ? { cachedInput: Number(reportedTokens.cachedInput) } : {}) };
-      this.database.saveEntity("run-telemetry", run.id, json({ tokens, tokenScope: "latest-turn", telemetryAt: this.now().toISOString() }));
+      this.database.saveEntity("run-telemetry", context.runId, json({ tokens, tokenScope: "latest-turn", telemetryAt: this.now().toISOString() }));
     }
     const relevant=recorded&&Array.isArray(usage.observations)?usage.observations.filter(value=>value&&["turn","run","session"].includes(value.scope)):[];
     return Boolean(relevant.length&&relevant.every(value=>value.completeness==="complete"));
@@ -2015,13 +2024,13 @@ export class ControllerService {
     if (!adapter.usage||this.usageReadClosed) return undefined;
     const session=this.database.getEntity<JsonValue>("adapter-session",sessionId) as unknown as AdapterSession|undefined;
     const run=session?this.database.getEntity<JsonValue>("run",session.runId) as unknown as Run|undefined:undefined;
-    const scope=run?this.usageSourceScope(run,adapter):undefined;if(!run||!scope)return undefined;
+    const source=run?this.runUsageSource(run,adapter):undefined;if(!run||!source)return undefined;
     const signal=this.usageShutdown.signal;let cancel:()=>void=()=>{};
     const closed=new Promise<never>((_,reject)=>{cancel=()=>reject(new AdapterContractError("USAGE_READ_CLOSED","Usage read admission is closed"));signal.addEventListener("abort",cancel,{once:true});if(signal.aborted)cancel();});
     let usage:Record<string,unknown>;
     try{usage=await Promise.race([adapter.usage(sessionId),closed]);}finally{signal.removeEventListener("abort",cancel);}
-    if(this.usageReadClosed||this.usageSourceScope(run,adapter)!==scope)return undefined;
-    this.recordProfileUsage(run,usage);
+    if(this.usageReadClosed||!isDeepStrictEqual(this.runUsageSource(run,adapter),source))return undefined;
+    this.recordProfileUsage(source.context,usage);
     return this.recordProfileResource(profileId,sessionId,usage);
   }
 

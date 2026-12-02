@@ -112,6 +112,7 @@ it("keeps cumulative snapshots from separate attempts and native producers from 
 });
 it("never enriches or aliases an immutable historical event with unproven producer identity",()=>{
  const db=new DispatcherDatabase(":memory:"),store=new UsageObservations(db);store.record([sample],context);const original=db.listEntities("usage-observation");
+ expect(store.record([sample],{...context,attempt:1,nativeSessionId:"native-1",turnId:"turn-1"})).toBe(0);
  expect(()=>store.record([attributed],attributedContext)).toThrowError(expect.objectContaining({code:"USAGE_EVENT_CONFLICT"}));
  expect(db.listEntities("usage-observation")).toEqual(original);expect(store.query().observations[0]).not.toHaveProperty("attempt");expect(store.query().observations[0]).not.toHaveProperty("producerOrigin");db.close();
 });

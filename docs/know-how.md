@@ -1104,6 +1104,9 @@
   check. Re-enumerating all Runs by profile/session adds history-sized decoding
   work to each read and discards the exact context already checked. Keep the
   same Run ID/generation for normalized observations and legacy token telemetry.
+  Compare attempt, native session and turn against the saved Run and adapter
+  binding before accepting scoped tokens. Legacy observations keep their prior
+  identity fields on replay even when the binding is now available.
 
 - Preserve owning-cache quota state across remote transport: source freshness,
   last success and account context are evidence, not a new Controller read time.

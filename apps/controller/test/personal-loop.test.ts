@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync,readFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AdapterContractError, readCodexQuota, type AgentAdapter, type CodexBackend, type CodexTurnResult, type CodexReadRequest } from "@dispatcher/adapters";
+import { AdapterContractError, readCodexQuota, type AdapterSession, type AgentAdapter, type CodexBackend, type CodexTurnResult, type CodexReadRequest } from "@dispatcher/adapters";
 import type { DispatcherConfig, SecretMetadata, SecretStore } from "@dispatcher/config";
 import type { Run, Task, TaskContract } from "@dispatcher/domain";
 import { DispatcherDatabase,InteractionStore,ModelInvocationStore,type JsonValue } from "@dispatcher/persistence";
@@ -327,6 +327,48 @@ describe("personal Slack–Linear loop", () => {
       expect(f.service.database.getEntity("run-telemetry",run.id)).toMatchObject({tokens:{input:12,output:0,cachedInput:0},tokenScope:"latest-turn"});
     }finally{inventory.mockRestore();}
   });
+  it.each(["matching", "wrong-attempt", "wrong-session", "wrong-turn"] as const)(
+    "admits final native tokens only for the bound Run turn (%s)", async scenario => {
+      const f = await setup();
+      await f.service.app.inject({headers:OWNER,method:"POST",url:`/api/tasks/${f.taskId}/dispatch`,payload:{profileId:"orion"}});
+      f.control.turn = "completed";
+      await f.service.runBackgroundCycle();
+      const internal = f.service as unknown as {
+        agentAdapters: Map<string, AgentAdapter>;
+        usageReads: Map<string, {promise: Promise<void>}>;
+      };
+      await Promise.all([...internal.usageReads.values()].map(read => read.promise));
+      const run = f.run();
+      const session = f.service.database.getEntity<AdapterSession>("adapter-session", run.sessionId)!;
+      expect(run.providerSessionId).toBe("provider-thread-1");
+      expect(session.providerSessionId).toBe(run.providerSessionId);
+      expect(session.turnId).toEqual(expect.any(String));
+      const nativeUsage = {
+        ...usageFact(f, "native-turn-usage").observations[0],
+        generation: run.generation,
+        attempt: scenario === "wrong-attempt" ? run.attempt + 1 : run.attempt,
+        nativeSessionId: scenario === "wrong-session" ? "old-native-session" : session.providerSessionId,
+        turnId: scenario === "wrong-turn" ? "old-turn" : session.turnId,
+      };
+      vi.spyOn(internal.agentAdapters.get(run.profileId)!, "usage").mockResolvedValue({
+        observations: [nativeUsage], tokens: {input: 12, output: 0},
+      });
+      f.control.now = new Date(f.control.now.getTime() + 60_000);
+      await f.service.runBackgroundCycle();
+      await Promise.all([...internal.usageReads.values()].map(read => read.promise));
+      const usage = (await f.service.app.inject({headers:OWNER,url:`/api/usage?runId=${run.id}`})).json();
+      const telemetry = f.service.database.getEntity("run-telemetry", run.id);
+      if (scenario === "matching") {
+        expect(usage.observations).toEqual([expect.objectContaining(nativeUsage)]);
+        expect(usage.errors).toEqual([]);
+        expect(telemetry).toMatchObject({tokens:{input:12,output:0}});
+      } else {
+        expect(usage.observations).toEqual([]);
+        expect(usage.errors).toEqual([expect.objectContaining({reasonCode:"USAGE_INVALID"})]);
+        expect(telemetry).toBeUndefined();
+      }
+    },
+  );
   it("keeps telemetry read failure separate from a completed native execution",async()=>{
     const f=await setup();await f.service.app.inject({headers:OWNER,method:"POST",url:`/api/tasks/${f.taskId}/dispatch`,payload:{profileId:"orion"}});
     const adapter=(f.service as unknown as {agentAdapters:Map<string,AgentAdapter>}).agentAdapters.get("orion")!;vi.spyOn(adapter,"usage").mockRejectedValue(Error("telemetry reader unavailable"));f.control.turn="completed";

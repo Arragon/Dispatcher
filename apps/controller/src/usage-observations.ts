@@ -1,7 +1,7 @@
 import {decimalAmount as amount,decimalString as decimal,usageAggregationTime,capturePricingSnapshot,estimateCost,type CostEstimateProjection,type Run,type UsageObservationV1} from "@dispatcher/domain";
 import type {DispatcherDatabase,JsonValue} from "@dispatcher/persistence";
 import {contentHash} from "./task-publications.js";
-export type UsageContext={profileId:string;runId:string;sessionId:string;nativeSessionId?:string;
+export type UsageContext={profileId:string;runId:string;sessionId:string;nativeSessionId?:string;turnId?:string;
  /** Trusted owning producer registration; incoming observations cannot self-authorize a namespace or scope. */
  producer?:{id:string;scope:UsageObservationV1["scope"]}}&({generation:number;attempt?:number;standalone?:false}|{standalone:true;generation?:never;attempt?:never});
 export class UsageObservationError extends Error{constructor(readonly code:string,message:string){super(message);this.name="UsageObservationError";}}
@@ -15,6 +15,7 @@ function normalize(value:unknown,context:UsageContext,collectedAt:string):UsageO
  const account=value.scope==="account-period";
  if(context.attempt!==undefined&&(!Number.isSafeInteger(context.attempt)||context.attempt<1)||context.nativeSessionId!==undefined&&!identifier(context.nativeSessionId)||context.producer&&(!identifier(context.producer.id)||context.producer.scope!==value.scope))return fail("Usage producer context is invalid");
  if(value.attempt!==undefined&&(account||context.standalone||value.attempt!==context.attempt)||value.nativeSessionId!==undefined&&(account||value.nativeSessionId!==context.nativeSessionId))return fail("Usage belongs to another native attempt");
+ if(value.scope==="turn"&&(value.attempt!==undefined||value.nativeSessionId!==undefined)&&context.turnId!==undefined&&value.turnId!==context.turnId)return fail("Usage belongs to another turn");
  let producerOrigin:UsageObservationV1["producerOrigin"];
  if(value.producerOrigin!==undefined){
   const origin=value.producerOrigin;
@@ -30,7 +31,10 @@ function normalize(value:unknown,context:UsageContext,collectedAt:string):UsageO
  for(const metric of metrics)if(metric.includedIn){const parent=metrics.find(parent=>parent.name===metric.includedIn);if(!parent||parent.name===metric.name||parent.unit!==metric.unit||amount(metric.value)>amount(parent.value))return fail("Usage inclusion is invalid");const visited=new Set([metric.name]);let current=parent;while(current.includedIn){if(visited.has(current.name))return fail("Usage inclusion is cyclic");visited.add(current.name);const next=metrics.find(candidate=>candidate.name===current.includedIn);if(!next)return fail("Usage inclusion is invalid");current=next;}}
  let period:UsageObservationV1["period"];
  if(value.period!==undefined){const raw=value.period;if(!object(raw)||Object.entries(raw).some(([key,value])=>!["start","end","resetsAt"].includes(key)||!date(value)))return fail("Usage period is invalid");period=raw as UsageObservationV1["period"];if(period?.start&&period.end&&Date.parse(period.start)>Date.parse(period.end))return fail("Usage period is reversed");}
- return {version:1,eventId:value.eventId,profileId:context.profileId,...(!account?{sessionId:context.sessionId,...(context.nativeSessionId?{nativeSessionId:context.nativeSessionId}:{}),...(!context.standalone?{runId:context.runId,generation:context.generation,...(context.attempt!==undefined?{attempt:context.attempt}:{})}:{})}:{}),...(producerOrigin?{producerOrigin}:{}),...(value.occurredAt!==undefined?{occurredAt:value.occurredAt as string}:{}),...(scalar(value.turnId)?{turnId:value.turnId}:{}),scope:value.scope as UsageObservationV1["scope"],mode:value.mode as UsageObservationV1["mode"],observedAt:value.observedAt,collectedAt,source:value.source as UsageObservationV1["source"],completeness:value.completeness as UsageObservationV1["completeness"],metrics,...(period?{period:structuredClone(period)}:{})};
+ // A later binding cannot add identity fields to an immutable legacy event on replay.
+ const nativeSessionId=value.nativeSessionId!==undefined||producerOrigin?context.nativeSessionId:undefined;
+ const attempt=value.attempt!==undefined||producerOrigin?context.attempt:undefined;
+ return {version:1,eventId:value.eventId,profileId:context.profileId,...(!account?{sessionId:context.sessionId,...(nativeSessionId?{nativeSessionId}:{}),...(!context.standalone?{runId:context.runId,generation:context.generation,...(attempt!==undefined?{attempt}:{})}:{})}:{}),...(producerOrigin?{producerOrigin}:{}),...(value.occurredAt!==undefined?{occurredAt:value.occurredAt as string}:{}),...(scalar(value.turnId)?{turnId:value.turnId}:{}),scope:value.scope as UsageObservationV1["scope"],mode:value.mode as UsageObservationV1["mode"],observedAt:value.observedAt,collectedAt,source:value.source as UsageObservationV1["source"],completeness:value.completeness as UsageObservationV1["completeness"],metrics,...(period?{period:structuredClone(period)}:{})};
 }
 const scopeKey=(value:UsageObservationV1)=>({profileId:value.profileId,runId:value.runId,sessionId:value.sessionId,generation:value.generation,attempt:value.attempt,nativeSessionId:value.nativeSessionId,producerId:value.producerOrigin?.producerId,turnId:value.turnId,scope:value.scope,period:value.period});
 const replayHash=(record:UsageObservationV1)=>contentHash({...record,collectedAt:undefined});

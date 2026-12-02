@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CodexAdapter, StructuredCliAdapter, type CodexBackend, type CliStartInput,type AgentAdapter } from "@dispatcher/adapters";
+import { CodexAdapter, StructuredCliAdapter, type CodexBackend, type CliStartInput,type AgentAdapter, type NormalizedCodexEvent } from "@dispatcher/adapters";
 import {InteractionStore,ModelInvocationStore,type JsonValue} from "@dispatcher/persistence";
 import type {Run,TaskContract} from "@dispatcher/domain";
 import type {NativeInteractions} from "../src/native-interactions.js";
@@ -27,7 +27,7 @@ async function setup() {
   const f = { directory, services: [] as ControllerService[] }; fixtures.push(f);
   const starts: Array<Parameters<CodexBackend["start"]>[0]> = [];
   const cliStarts: CliStartInput[] = [];
-  const control = { usageEvents:[] as Array<{type:"usage";summary:string;observedAt:string;tokens:{input:number;output:number;cachedInput?:number}}>,failStart: false, completed: false, modelId: "catalog-model",modelIds:[] as string[], authenticated:true,efforts:["low","medium"] };
+  const control = { usageEvents:[] as NormalizedCodexEvent[],failStart: false, completed: false, modelId: "catalog-model",modelIds:[] as string[], authenticated:true,efforts:["low","medium"] };
   const classificationRequests:Record<string,unknown>[]=[];
   const backend: CodexBackend = { start(input) { if(control.failStart) throw Object.assign(new Error("spawn fixture ENOENT"),{code:"ENOENT"}); starts.push(input); writeFileSync(join(input.workspacePath,"result.txt"),"completed locally\n"); return {status:()=>control.completed?"completed":"running",events:()=>control.usageEvents,cancel:async()=>undefined,result:async()=>({state:"completed",summary:"implemented",providerSessionId:"native-fixture-thread",events:control.usageEvents})}; } };
   const clock = { now: new Date() };
@@ -560,9 +560,29 @@ it("retains the reviewed create-only baseline when its branch moves before savin
  const f=await setup(),p=(await f.preview()).json(),before=execFileSync("git",["-C",f.root,"rev-parse","HEAD"],{encoding:"utf8"}).trim();writeFileSync(join(f.root,"later.txt"),"later");execFileSync("git",["-C",f.root,"add","later.txt"]);execFileSync("git",["-C",f.root,"commit","-m","later"]);const saved=(await f.commit(p)).json();expect(saved.state).toBe("TASK_CREATED");expect(f.service.database.getTaskContract(saved.taskId)).toMatchObject({workspace:{baseCommit:before}});expect(f.starts).toHaveLength(0);
 });
 
-it("collects qualified standalone usage in the background with no open session UI or canonical Run",async()=>{
- const f=await setup(),workspace=await f.service.workspaces.create({repositoryId:"repo",taskId:"trial",runId:"trial-workspace",attempt:1,baseRef:"main",scopePaths:["."]}),started=await f.service.app.inject({headers:OWNER,method:"POST",url:"/api/agents/profiles/codex-local/runs",payload:{workspacePath:workspace.path,prompt:"Controlled standalone usage"}});expect(started.statusCode,started.body).toBe(201);const id=started.json().session.id;f.control.usageEvents=[{type:"usage",summary:"Known native usage",observedAt:"2026-10-16T12:00:00Z",tokens:{input:120,output:4,cachedInput:80}}];f.control.completed=true;
- await f.service.runBackgroundCycle();const result=(await f.service.app.inject({headers:OWNER,url:`/api/usage?sessionId=${id}`})).json();expect(result.observations).toHaveLength(1);expect(result.observations[0]).toMatchObject({profileId:"codex-local",sessionId:id,scope:"turn",observedAt:"2026-10-16T12:00:00Z",metrics:expect.arrayContaining([{name:"cachedInput",value:"80",unit:"tokens",includedIn:"input"}])});expect(result.observations[0]).not.toHaveProperty("runId");expect(result.observations[0]).not.toHaveProperty("generation");expect(f.service.database.listEntities("run")).toHaveLength(0);expect(f.service.database.listCanonicalTasks()).toHaveLength(0);await f.service.runBackgroundCycle();expect((await f.service.app.inject({headers:OWNER,url:`/api/usage?sessionId=${id}`})).json().observations).toHaveLength(1);expect((await f.service.app.inject({headers:OWNER,url:"/api/usage?sessionId=another"})).json().observations).toHaveLength(0);expect(f.starts).toHaveLength(1);
+it.each(["legacy", "snapshot"] as const)("collects qualified standalone %s usage without an open session UI or canonical Run",async source=>{
+ const f=await setup();
+ const workspace=await f.service.workspaces.create({repositoryId:"repo",taskId:"trial",runId:"trial-workspace",attempt:1,baseRef:"main",scopePaths:["."]});
+ const started=await f.service.app.inject({headers:OWNER,method:"POST",url:"/api/agents/profiles/codex-local/runs",payload:{workspacePath:workspace.path,prompt:"Controlled standalone usage"}});
+ expect(started.statusCode,started.body).toBe(201);
+ const id=started.json().session.id;
+ f.control.usageEvents=[{type:"usage",summary:"Known native usage",observedAt:"2026-10-16T12:00:00Z",tokens:{input:120,output:4,cachedInput:80},...(source==="snapshot"?{snapshot:{revision:2,complete:true}}:{})}];
+ f.control.completed=true;
+ await f.service.runBackgroundCycle();
+ const result=(await f.service.app.inject({headers:OWNER,url:`/api/usage?sessionId=${id}`})).json();
+ expect(result.observations).toHaveLength(1);
+ const [observation]=result.observations;
+ expect(observation).toMatchObject({profileId:"codex-local",sessionId:id,scope:"turn",observedAt:"2026-10-16T12:00:00Z",metrics:expect.arrayContaining([{name:"cachedInput",value:"80",unit:"tokens",includedIn:"input"}])});
+ expect(observation.nativeSessionId).toBe(source==="snapshot"?"native-fixture-thread":undefined);
+ expect(observation).not.toHaveProperty("runId");
+ expect(observation).not.toHaveProperty("generation");
+ expect(observation).not.toHaveProperty("attempt");
+ expect(f.service.database.listEntities("run")).toHaveLength(0);
+ expect(f.service.database.listCanonicalTasks()).toHaveLength(0);
+ await f.service.runBackgroundCycle();
+ expect((await f.service.app.inject({headers:OWNER,url:`/api/usage?sessionId=${id}`})).json().observations).toHaveLength(1);
+ expect((await f.service.app.inject({headers:OWNER,url:"/api/usage?sessionId=another"})).json().observations).toHaveLength(0);
+ expect(f.starts).toHaveLength(1);
 });
 it("retries standalone usage persistence after terminal state without another native start",async()=>{
  const f=await setup(),workspace=await f.service.workspaces.create({repositoryId:"repo",taskId:"trial",runId:"trial-usage-retry",attempt:1,baseRef:"main",scopePaths:["."]}),started=(await f.service.app.inject({headers:OWNER,method:"POST",url:"/api/agents/profiles/codex-local/runs",payload:{workspacePath:workspace.path,prompt:"Controlled standalone usage"}})).json(),id=started.session.id;f.control.usageEvents=[{type:"usage",summary:"Known usage",observedAt:"2026-10-16T12:00:00Z",tokens:{input:10,output:0}}];f.control.completed=true;
