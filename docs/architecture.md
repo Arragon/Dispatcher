@@ -1684,6 +1684,9 @@ requires server-supported historyRead, and clears its bounded window on a
 meaningful binding/control/capability change or current header failure. A valid
 CONFLICT control state alone does not revoke an authorized read; identity
 conflicts still refuse it. The new scope starts collapsed and must be reopened.
+The Run summary can advertise a qualified history reader before a state
+observation exists by checking the same binding, authorization and scoped
+source used by the history endpoint without requesting transcript content.
 The viewer retains plain text, source/range warnings and opaque cursors, with
 50 entries per request and at most ten pages/500 rows per explicit window.
 Saved NativeSessionSummary facts and native mutation availability stay separate.

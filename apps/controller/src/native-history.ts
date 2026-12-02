@@ -56,6 +56,13 @@ export class NativeHistoryService {
       return {scopeFingerprint:source.scopeFingerprint,port:source.port,method:source.port.history,read:source.port.history.bind(source.port)};
     }catch(error){if(error instanceof NativeHistoryError)throw error;return {state:"unknown",code:"NATIVE_HISTORY_SOURCE_UNAVAILABLE"};}
   }
+  hasQualifiedSource(principal:InteractionPrincipal,sessionId:string):boolean {
+    try {
+      const selected = this.context(sessionId);
+      this.authorize(principal, selected.scope);
+      return !("state" in this.source(selected.binding));
+    } catch { return false; }
+  }
   async readNativeHistory(principal:InteractionPrincipal,sessionId:string,request:Partial<HistoryRequest>={}):Promise<HistoryPage> {
     const actor=structuredClone(principal);
     // Reject anonymous/unprivileged requests before looking up even session existence.

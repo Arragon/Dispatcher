@@ -5759,7 +5759,15 @@ export class ControllerService {
           else {const adapter=this.agentAdapters.get(run.profileId);if(adapter?.interaction===port)capabilities=readInteractionCapabilities(port);}
         }
       }catch{/* An invalid declaration cannot qualify any capability. */}
-      return {run,contract,nativeSession:nativeSessionView(this.database,run,capabilities,this.now())};
+      const nativeSession = nativeSessionView(this.database, run, capabilities, this.now());
+      const historyRead = nativeSession.capabilities.find(capability => capability.name === "historyRead");
+      if (nativeSession.identity === "bound" && nativeSession.control && historyRead?.support === "unknown"
+        && capabilities?.historyRead?.support === "supported"
+        && this.nativeHistoryService(run).hasQualifiedSource({...this.principalFor(request),profileId:run.profileId}, run.sessionId)) {
+        historyRead.support = "supported";
+        historyRead.level = "runtime-verified";
+      }
+      return {run,contract,nativeSession};
     });
     this.app.get<{Params:{id:string}}>("/api/runs/:id/control",async(request,reply)=>{
       const run=this.database.getEntity<JsonValue>("run",request.params.id) as unknown as Run|undefined;
