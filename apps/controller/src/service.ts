@@ -883,6 +883,15 @@ export class ControllerService {
           this.saveStartupReceipts(current);return;
         }
         if(isTerminalRunState(current.state))return;
+        if (current.providerId === "codex" && current.executionSelection?.backendId === "codex-exec-json" && !current.providerSessionId) {
+          const session = this.database.getEntity<JsonValue>("adapter-session", current.sessionId) as unknown as AdapterSession | undefined;
+          // The guarded start check above matches the stored session and exact execution.
+          if (typeof session?.providerSessionId === "string" && session.providerSessionId
+            && session.modelInvocationId && session.modelInvocationId === session.turnId) {
+            current.providerSessionId = session.providerSessionId;
+            this.database.saveEntity("run", current.id, json(current));
+          }
+        }
         this.markRemoteUnavailable(current.id,"Local startup or process ownership is unconfirmed after Controller restart; inspect the original execution","NATIVE_OUTCOME_UNKNOWN",current);
         const unavailable=this.database.getEntity<JsonValue>("run",current.id) as unknown as Run;this.saveStartupReceipts(unavailable);
       });

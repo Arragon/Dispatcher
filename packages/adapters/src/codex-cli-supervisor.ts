@@ -9,6 +9,7 @@ export type CliOwnerCommand = { type: "start"; request: CliLaunch } | { type: "c
 export type CliOwnerEvent =
   | { type: "ready" }
   | { type: "started"; pid: number | undefined }
+  | { type: "native-session"; id: string }
   | { type: "telemetry"; events: NormalizedCodexEvent[] }
   | { type: "settled"; result: CodexTurnResult; drainedAt?: string }
   | { type: "cancelled"; confirmed: boolean }
@@ -33,6 +34,7 @@ export class SupervisedCodexTurn implements CodexTurn {
   #launchSent = false;
   #telemetry = new Map<NormalizedCodexEvent["type"], NormalizedCodexEvent>();
   #start = deferred<void>();
+  #identity = deferred<string | undefined>();
   #outcome = deferred<CodexTurnResult>();
   #stop: ReturnType<typeof deferred<void>> | undefined;
   readonly #owner;
@@ -53,6 +55,7 @@ export class SupervisedCodexTurn implements CodexTurn {
     const onUnknown = () => {
       clearTimeout(startup);
       this.#start.reject(this.#launchSent ? startUnknown() : startNotSent());
+      this.#identity.resolve(undefined);
       this.#outcome.reject(new AdapterContractError("CODEX_CLI_OWNER_UNKNOWN", "The original Codex execution needs reconciliation"));
       this.#stop?.reject(stopUnknown());
       if (owner.connected) owner.disconnect();
@@ -80,10 +83,16 @@ export class SupervisedCodexTurn implements CodexTurn {
           this.#pid = event.pid;
           this.#start.resolve();
           break;
+        case "native-session":
+          if (this.#launchSent && typeof event.id === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(event.id)) {
+            this.#identity.resolve(event.id);
+          }
+          break;
         case "telemetry":
           for (const item of event.events) this.#telemetry.set(item.type, item);
           break;
         case "settled":
+          this.#identity.resolve(undefined);
           this.#drainedAt = event.drainedAt;
           this.#completed = true;
           for (const item of event.result.events) {
@@ -105,6 +114,7 @@ export class SupervisedCodexTurn implements CodexTurn {
   get processId(): number | undefined { return this.#pid; }
   status(): "running" | "completed" { return this.#completed ? "completed" : "running"; }
   ready(): Promise<void> { return this.#start.promise; }
+  providerSessionIdentity(): Promise<string | undefined> { return this.#identity.promise; }
   result(): Promise<CodexTurnResult> { return this.#outcome.promise; }
   events(): NormalizedCodexEvent[] { return structuredClone([...this.#telemetry.values()]); }
   drainProof(): { producer: "owned-process-group"; completedAt: string } | undefined {

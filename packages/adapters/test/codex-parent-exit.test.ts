@@ -6,6 +6,38 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
 import type * as Codex from "../src/codex.js";
+import type * as Generic from "../src/generic.js";
+
+it.runIf(process.platform === "darwin")("retains the original Codex identity before the active turn exits", async () => {
+  const worktree = mkdtempSync(join(tmpdir(), "codex-owner-identity-"));
+  const threadId = "718e5563-07e4-4cc1-992d-d67ab87fdd07";
+  writeFileSync(join(worktree, "exec"), [
+    "console.log(" + JSON.stringify(JSON.stringify({type:"thread.started",thread_id:threadId})) + ");",
+    "process.once('SIGINT', () => process.exit(1));",
+    "setInterval(() => {}, 1_000);",
+  ].join("\n"));
+  const {CodexAdapter,CodexCliBackend} = await import(new URL("../dist/codex.js",import.meta.url).href) as typeof Codex;
+  const {MemorySessionStore} = await import(new URL("../dist/generic.js",import.meta.url).href) as typeof Generic;
+  const store = new MemorySessionStore();
+  const adapter = new CodexAdapter(
+    {id:"fixture",alias:"Fixture",executable:process.execPath,codexHome:worktree},
+    new CodexCliBackend({watchParentExit:true}),
+    store,
+  );
+  try {
+    const session = await adapter.start({
+      runId:"fixture",workspacePath:worktree,execution:{generation:1,attempt:1,leaseId:"original-lease"},
+    });
+    await vi.waitFor(() => expect(store.load(session.id)).toMatchObject({
+      state:"RUNNING",providerSessionId:threadId,modelInvocationId:session.modelInvocationId,
+      execution:{generation:1,attempt:1,leaseId:"original-lease"},
+    }));
+    expect(adapter.hasActiveOperations()).toBe(true);
+  } finally {
+    await adapter.stopOwnedCliTurns();
+    rmSync(worktree, {recursive:true,force:true});
+  }
+});
 
 it.runIf(process.platform === "darwin")("does not launch after admission changes while the owner starts", async () => {
   const worktree = mkdtempSync(join(tmpdir(), "codex-owner-admission-"));

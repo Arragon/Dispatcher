@@ -50,7 +50,7 @@ function runOwner(): void {
         if (event.type !== "usage" && event.type !== "resource") return;
         telemetry.set(event.type, event);
         flushTelemetry();
-      });
+      }, id => send({ type: "native-session", id }));
       send({ type: "started", pid: original.processId });
       void original.result().then(async result => {
         await cancellation;

@@ -139,14 +139,18 @@ export class CodexCliBackend implements CodexBackend {
 }
 
 /** Direct child handle, used inside the isolated CLI owner and by standalone adapters. */
-export function spawnDirectCodexCliTurn(input: CliLaunch, onEvent?: (event: NormalizedCodexEvent) => void): SpawnedCodexTurn {
+export function spawnDirectCodexCliTurn(
+  input: CliLaunch,
+  onEvent?: (event: NormalizedCodexEvent) => void,
+  onProviderSession?: (id: string) => void,
+): SpawnedCodexTurn {
   return new SpawnedCodexTurn(spawn(input.executable, input.args, {
     cwd: input.workspacePath,
     shell: false,
     detached: process.platform !== "win32",
     stdio: ["ignore", "pipe", "pipe"],
     env: childExecutionEnvironment(process.env, { PWD: input.workspacePath, CODEX_HOME: input.codexHome }),
-  }), onEvent);
+  }), onEvent, onProviderSession);
 }
 
 const isOwnedCliTurn = (turn: CodexTurn | undefined): turn is SpawnedCodexTurn | SupervisedCodexTurn =>
@@ -167,7 +171,11 @@ class SpawnedCodexTurn implements CodexTurn {
   private record(event:NormalizedCodexEvent):void{this.retainedEvents.push(event);if(this.retainedEvents.length>256)this.retainedEvents.shift();if(event.type!=="activity")this.criticalEvents.set(event.type,event);this.onEvent?.(event);}
   events():NormalizedCodexEvent[]{const events=[...this.retainedEvents];for(const event of this.criticalEvents.values())if(!events.includes(event))events.push(event);while(events.length>256)events.splice(Math.max(0,events.findIndex(event=>event.type==="activity")),1);return structuredClone(events);}
 
-  constructor(private readonly child: ChildProcess, private readonly onEvent?: (event: NormalizedCodexEvent) => void) {
+  constructor(
+    private readonly child: ChildProcess,
+    private readonly onEvent?: (event: NormalizedCodexEvent) => void,
+    onProviderSession?: (id: string) => void,
+  ) {
     this.ownership=new OwnedProcessGroup(child);
     this.normalExit=new Promise(resolve=>{
       child.once("exit",(code,signal)=>resolve(signal===null&&(code===0||code===1)));
@@ -187,7 +195,10 @@ class SpawnedCodexTurn implements CodexTurn {
         if (!line.trim()) continue;
         try {
           const event = JSON.parse(line) as Record<string, unknown>;
-          if (event.type === "thread.started" && typeof event.thread_id === "string") providerSessionId = event.thread_id;
+          if (event.type === "thread.started" && typeof event.thread_id === "string") {
+            if (providerSessionId === undefined) onProviderSession?.(event.thread_id);
+            providerSessionId = event.thread_id;
+          }
           if(event.type==="turn.completed")completedTurn=true;
           if(event.type==="turn.failed"||event.type==="error")failedTurn=true;
           const normalized = normalizeCodexEvent(event);
@@ -398,6 +409,16 @@ export class CodexAdapter implements AgentAdapter {
     session.state = "RUNNING";
     if (turn.processId !== undefined) session.processId = turn.processId;
     try { recordModelInvocation(this.store,session,"start",{id:model??null,options:typeof session.executionSelection?.nativeParameters.reasoningEffort==="string"?{reasoningEffort:session.executionSelection.nativeParameters.reasoningEffort}:{}});this.store.save(session); } catch (error) { await turn.cancel(); throw error; }
+    if (turn instanceof SupervisedCodexTurn) {
+      void turn.providerSessionIdentity().then(providerSessionId => {
+        if (!providerSessionId || this.turns.get(session.id) !== turn) return;
+        const current = this.store.load(session.id);
+        if (!current || current.state !== "RUNNING" || current.turnId !== session.turnId
+          || current.modelInvocationId !== session.modelInvocationId || current.providerSessionId !== undefined) return;
+        assertSessionModelBinding(current, session, providerSessionId);
+        this.store.save({...current,providerSessionId,updatedAt:new Date().toISOString()});
+      }).catch(() => undefined);
+    }
     return structuredClone(session);
     }catch(error){if(this.supportsExecutionRef&&!invoked)throw startPreparationFailure(error);throw error;}
     finally{this.pending--;}
