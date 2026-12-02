@@ -17,7 +17,7 @@ if(process.argv.includes('--version')){
  if(mode==='probe-gate'){fs.writeFileSync('probe-entered','yes');const timer=setInterval(()=>{if(fs.existsSync('probe-release')){clearInterval(timer);console.log('opencode v2.0.22');process.exit(0);}},10);return;}
  if(mode==='version-resistant'){fs.writeFileSync('version-pid.txt',String(process.pid));process.on('SIGTERM',()=>fs.writeFileSync('version-term.txt','owned'));setInterval(()=>{},1000);setTimeout(()=>process.exit(2),8000);return;}
  if(mode==='version-drift'){fs.renameSync(process.cwd(),process.cwd()+'.old');fs.mkdirSync(process.cwd());}
- console.log(mode==='unsupported'?'opencode v9.9.9':mode==='current-version'||mode==='version-mismatch'?'opencode v2.0.26':'opencode v2.0.22');process.exit(0);
+ console.log(mode==='unsupported'?'opencode v9.9.9':mode==='version-2.2'?'opencode v2.2.0':mode==='current-version'||mode==='version-mismatch'?'opencode v2.0.26':'opencode v2.0.22');process.exit(0);
 }
 fs.writeFileSync('started.json',JSON.stringify({pid:process.pid,args:process.argv.slice(2),cwd:process.cwd(),pwd:process.env.PWD,passwordPresent:!!process.env.OPENCODE_PASSWORD,context:process.env.DISPATCHER_NATIVE_CANARY,authority:!!process.env.DISPATCHER_OWNER_TOKEN||!!process.env.dispatcher_secret_store_key,serverPassword:!!process.env.OPENCODE_SERVER_PASSWORD,handoff:!!process.env.OPENCODE_PTY_HANDOFF}));
 process.on('SIGTERM',()=>{fs.writeFileSync('term.txt','owned');if(mode!=='resistant')process.exit(0);});
@@ -25,7 +25,7 @@ const server=http.createServer((req,res)=>{
  if(req.url==='/api/root-exit'){const child=require('node:child_process').spawn(process.execPath,['-e',"setTimeout(()=>process.exit(0),1800)"],{detached:true,stdio:['ignore','inherit','inherit']});child.unref();fs.writeFileSync('root-exiting','yes');process.exit(0);}
  if(req.headers.authorization!=='Basic '+Buffer.from('opencode:'+process.env.OPENCODE_PASSWORD).toString('base64')){res.writeHead(401);res.end('{}');return;}
  res.setHeader('content-type','application/json');
- if(req.url==='/api/info')res.end(JSON.stringify({version:mode==='info-version'?'9.9.9':mode==='current-version'?'2.0.26':'2.0.22',pid:mode==='info-pid'?process.pid+1:process.pid,urls:[],paths:{tmp:process.cwd()}}));
+ if(req.url==='/api/info')res.end(JSON.stringify({version:mode==='info-version'?'9.9.9':mode==='version-2.2'?'2.2.0':mode==='current-version'?'2.0.26':'2.0.22',pid:mode==='info-pid'?process.pid+1:process.pid,urls:[],paths:{tmp:process.cwd()}}));
  else if(req.url.startsWith('/api/location'))res.end(JSON.stringify({directory:process.cwd(),project:{id:'project',directory:process.cwd(),canonical:process.cwd()}}));
  else if(req.url==='/api/session'&&req.method==='POST'){
  let body='';req.on('data',chunk=>body+=chunk);req.on('end',()=>{const input=JSON.parse(body);fs.writeFileSync('session.json',JSON.stringify({id:'ses_a'+process.pid,projectID:'project',location:input.location,model:input.model,permissions:input.permissions,time:{created:1,updated:2}}));res.end(JSON.stringify({data:JSON.parse(fs.readFileSync('session.json','utf8'))}));});
@@ -105,7 +105,12 @@ it("closes the exact owned version probe even when it ignores TERM",async()=>{
  expect(await f.host.disconnectLocal()).toMatchObject({connection:"closed",ownedRoot:"not-created",callbacks:"drained"});expect(Date.now()-started).toBeLessThan(5000);expect(()=>process.kill(pid,0)).toThrow();await expect(f.host.ready()).rejects.toMatchObject({outcome:"not-created"});expect(existsSync(join(f.root,"started.json"))).toBe(false);
 },10000);
 
-it('admits the separately audited current version and pins its API identity',async()=>{const f=fixture('current-version'),port=await f.host.ready();expect(port.scope.protocolVersion).toBe('2.0.26');expect(await f.host.request({method:'GET',path:'/api/echo'})).toEqual({ok:true});expect((await f.host.disconnectLocal()).callbacks).toBe('drained');});
+it.each([['current-version','2.0.26'],['version-2.2','2.2.0']])('pins separately audited CLI and API identity (%s)',async(mode,version)=>{
+ const f=fixture(mode),port=await f.host.ready();
+ expect(port.scope.protocolVersion).toBe(version);
+ expect(await f.host.request({method:'GET',path:'/api/echo'})).toEqual({ok:true});
+ expect((await f.host.disconnectLocal()).callbacks).toBe('drained');
+});
 it('refuses an API version differing from its accepted CLI version',async()=>{const f=fixture('version-mismatch');await expect(f.host.ready()).rejects.toMatchObject({code:'OPENCODE_SERVER_IDENTITY_CHANGED'});expect((await f.host.disconnectLocal()).ownedRoot).toBe('exited');});
 
 it('captures native child environment once across probe readiness and strips Controller authority',async()=>{

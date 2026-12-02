@@ -95,10 +95,16 @@ function assertClosed(f:ReturnType<typeof fixture>){expect(readFileSync(f.closed
  it("makes native default identity material without exposing it",async()=>{
   const f=fixture(`if(path==='/api/model'){res.end(JSON.stringify({location,data:[model,{...model,id:'other'}]}));return;}if(path==='/api/model/default'){res.end(JSON.stringify({location,data:fs.existsSync(${JSON.stringify("REPLACE")})?{...model,id:'other'}:model}));return;}`.replace(JSON.stringify("REPLACE"),"__filename+'.default'"));const a=await readOpenCodeCatalog(f.input);writeFileSync(`${f.executable}.default`,"");const b=await readOpenCodeCatalog(f.input);expect(a.contextFingerprint).not.toBe(b.contextFingerprint);expect(a.revision).not.toBe(b.revision);assertClosed(f);
  });
+ it("returns a catalog when the exact 2.2.0 native version stays current",async()=>{
+  const f=fixture("if(path==='/api/info'){res.end(JSON.stringify({version:'2.2.0',pid:process.pid}));return;}");
+  expect(await readOpenCodeCatalog(f.input)).toMatchObject({freshness:"native-fresh",entries:[{id:"provider/native/model",access:"unconfirmed"}]});
+  assertClosed(f);
+ });
  it.each([
   ["wrong PID","if(path==='/api/info'){res.end(JSON.stringify({version:'2.0.26',pid:process.pid+1}));return;}","OPENCODE_CATALOG_UNAVAILABLE"],
   ["late PID change","if(path==='/api/info'&&reads>0){res.end(JSON.stringify({version:'2.0.26',pid:process.pid+1}));return;}if(path==='/api/model')reads++;","OPENCODE_CATALOG_UNAVAILABLE"],
   ["unsupported schema version","if(path==='/api/info'){res.end(JSON.stringify({version:'2.0.22',pid:process.pid}));return;}","NATIVE_VERSION_UNSUPPORTED"],
+  ["drift between qualified versions","if(path==='/api/model')reads++;if(path==='/api/info'&&reads>0){res.end(JSON.stringify({version:'2.2.0',pid:process.pid}));return;}","NATIVE_CONTEXT_CHANGED"],
   ["wrong location","if(path==='/api/location'){res.end(JSON.stringify({...location,directory:'/'}));return;}","OPENCODE_CATALOG_UNAVAILABLE"],
   ["foreign model project","if(path==='/api/model'){res.end(JSON.stringify({location:{...location,project:{id:'foreign'}},data:[model]}));return;}","OPENCODE_CATALOG_UNAVAILABLE"],
   ["foreign default project","if(path==='/api/model/default'){res.end(JSON.stringify({location:{...location,project:{id:'foreign'}},data:model}));return;}","OPENCODE_CATALOG_UNAVAILABLE"],

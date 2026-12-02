@@ -8,7 +8,8 @@ import {freezeExecutionSelection} from "./execution-selection.js";
 import type { NativeInteractionPort, NativeReadHandle, NativeReadRequest } from "./interaction-contracts.js";
 
 export const opencodeV2ProtocolVersion="2.0.22";
-export const opencodeV2ProtocolVersions=Object.freeze([opencodeV2ProtocolVersion,"2.0.26"] as const);
+export const opencodeV2AccountCatalogVersions=Object.freeze(["2.0.26","2.2.0"] as const);
+export const opencodeV2ProtocolVersions=Object.freeze([opencodeV2ProtocolVersion,...opencodeV2AccountCatalogVersions] as const);
 export type OpenCodeV2ProtocolVersion=typeof opencodeV2ProtocolVersions[number];
 export function isOpenCodeV2ProtocolVersion(value:unknown):value is OpenCodeV2ProtocolVersion {return opencodeV2ProtocolVersions.some(version=>version===value);}
 export interface OpenCodeV2Request {method:"GET"|"POST";path:string;query?:Record<string,string>;body?:unknown;signal?:AbortSignal;beforeSend?:()=>void}

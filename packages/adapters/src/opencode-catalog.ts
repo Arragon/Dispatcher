@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { AccountModelCatalog, ModelCatalogContext } from "@dispatcher/domain";
 import { AdapterContractError } from "./contracts.js";
 import type { CliAgentProfile } from "./ecosystem-cli.js";
+import { opencodeV2AccountCatalogVersions } from "./opencode-server.js";
 
 export type OpenCodeCatalogBackend = "opencode-cli-json" | "opencode-server-v2";
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -63,7 +64,7 @@ function directory(workspacePath: string): string {
   if (!s.isDirectory()) throw invalid();
   return digest({ path, dev: s.dev, ino: s.ino });
 }
-/** OpenCode 2.0.26 stores account bindings in SQLite. Read metadata only, never token/value columns. */
+/** Read the qualified SQLite account metadata fields, excluding token and credential values. */
 function accountBinding(database: string): string {
   const path = realpathSync(database), s = statSync(path), db = new DatabaseSync(path, { readOnly: true });
   try {
@@ -143,8 +144,10 @@ export async function readOpenCodeCatalog(original: { profile: CliAgentProfile; 
         return object(JSON.parse(body + decoder.decode()));
       };
       const verifyInfo = (info: Record<string, unknown>) => {
-        if (info.version !== "2.0.26") throw new AdapterContractError("NATIVE_VERSION_UNSUPPORTED", messages.NATIVE_VERSION_UNSUPPORTED);
+        const version = opencodeV2AccountCatalogVersions.find(candidate => candidate === info.version);
+        if (!version) throw new AdapterContractError("NATIVE_VERSION_UNSUPPORTED", messages.NATIVE_VERSION_UNSUPPORTED);
         if (info.pid !== child.pid) throw invalid();
+        return version;
       };
       const locationIdentity = (value: unknown) => {
         const location = object(value);
@@ -155,7 +158,7 @@ export async function readOpenCodeCatalog(original: { profile: CliAgentProfile; 
         for (const key of ["directory", "canonical"] as const) if (project[key] !== undefined) supplied[key] = text(project[key], 512);
         return digest(supplied);
       };
-      verifyInfo(await get("/api/info", false));
+      const version = verifyInfo(await get("/api/info", false));
       const location = await get("/api/location"), projectIdentity = locationIdentity(location), projectId = text(object(location.project).id, 512);
       const locatedData = (result: Record<string, unknown>) => {
         const where = object(result.location); if (directory(text(where.directory)) !== originalDirectory) throw invalid();
@@ -174,7 +177,7 @@ export async function readOpenCodeCatalog(original: { profile: CliAgentProfile; 
       if (!Array.isArray(models) || !models.length) throw invalid();
       const nativeDefault = locatedData(await get("/api/model/default")), again = await readModels();
       if (digest(models) !== digest(again)) throw changed();
-      verifyInfo(await get("/api/info", false));
+      if (verifyInfo(await get("/api/info", false)) !== version) throw changed();
       if (locationIdentity(await get("/api/location")) !== projectIdentity) throw changed();
       assertLive();
       const contextFingerprint = digest({ profileId: profile.id, backendId, executable: originalExecutable, runnerId: context.runnerId, repositoryId: context.repositoryId, executionContextRef: context.executionContextRef, physicalProject: originalDirectory, nativeProject: projectIdentity, auth, defaultModel: nativeDefault, modelConfiguration: models });

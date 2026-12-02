@@ -805,6 +805,8 @@
   owned private service exposes enabled text candidates through `/api/model`.
   Qualify the native response/account metadata schema, bind the physical project,
   query twice for a stable snapshot, and close the owned process before returning.
+  OpenCode 2.2.0 uses the same qualified account metadata fields. Pin the reported
+  API version for the complete query, even across two individually accepted versions.
   Capture workspace/account/environment before executable resolution, execute the
   fingerprinted physical file and recheck all captured fences after cleanup. Native
   project IDs and optional directory/canonical strings identify native scope; freeze
