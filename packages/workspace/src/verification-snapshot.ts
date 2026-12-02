@@ -114,10 +114,21 @@ export class VerificationSnapshots {
       await this.assertIndex(candidate.path);
       if(await this.content(candidate.path)!==candidate.contentFingerprint)throw Error("snapshot content");
       await assertRepositoryIdentity({root:candidate.path,rootIdentity:candidate.rootIdentity});
-      if(await realpath(await this.gitRaw(candidate.path,["rev-parse","--show-toplevel"]))!==candidate.path||await realpath(await this.gitRaw(candidate.path,["rev-parse","--path-format=absolute","--git-common-dir"]))!==candidate.commonDirectory)throw Error("snapshot");
-      // Qualify both object identities in one read before status traverses the worktree.
-      const revisions=(await this.gitRaw(candidate.path,["rev-parse","HEAD","HEAD^{tree}"])).split("\n");
-      if(revisions.length!==2||revisions[0]!==candidate.commit||revisions[1]!==candidate.tree||await this.git(candidate.path,["status","--porcelain=v1","--untracked-files=all"]))throw Error("snapshot");
+      const metadata = (await this.gitRaw(candidate.path, [
+        "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "HEAD", "HEAD^{tree}",
+      ])).split("\n");
+      let [top, common, commit, tree] = metadata;
+      // Git prints raw paths, so an embedded LF requires separate path reads.
+      if (metadata.length !== 4) {
+        top = await this.gitRaw(candidate.path, ["rev-parse", "--show-toplevel"]);
+        common = await this.gitRaw(candidate.path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        const revisions = (await this.gitRaw(candidate.path, ["rev-parse", "HEAD", "HEAD^{tree}"])).split("\n");
+        if (revisions.length !== 2) throw Error("snapshot");
+        [commit, tree] = revisions;
+      }
+      if (!top || !common || await realpath(top) !== candidate.path || await realpath(common) !== candidate.commonDirectory ||
+          commit !== candidate.commit || tree !== candidate.tree ||
+          await this.git(candidate.path, ["status", "--porcelain=v1", "--untracked-files=all"])) throw Error("snapshot");
     }catch{throw new WorkspacePolicyError("VERIFICATION_SNAPSHOT_CHANGED","Verification snapshot identity or code changed");}
   }
 }
